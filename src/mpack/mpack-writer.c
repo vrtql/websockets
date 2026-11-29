@@ -992,7 +992,7 @@ void mpack_write_i16(mpack_writer_t* writer, int16_t value) {
         if (value <= 127) {
             // we encode positive and negative fixints together
             MPACK_WRITE_ENCODED(mpack_encode_fixint, MPACK_TAG_SIZE_FIXINT, (int8_t)value);
-        } else if (value <= MPACK_UINT8_MAX) {
+        } else if (value <= (int32_t)MPACK_UINT8_MAX) {
             MPACK_WRITE_ENCODED(mpack_encode_u8, MPACK_TAG_SIZE_U8, (uint8_t)value);
         } else {
             MPACK_WRITE_ENCODED(mpack_encode_u16, MPACK_TAG_SIZE_U16, (uint16_t)value);
@@ -1014,9 +1014,9 @@ void mpack_write_i32(mpack_writer_t* writer, int32_t value) {
         if (value <= 127) {
             // we encode positive and negative fixints together
             MPACK_WRITE_ENCODED(mpack_encode_fixint, MPACK_TAG_SIZE_FIXINT, (int8_t)value);
-        } else if (value <= MPACK_UINT8_MAX) {
+        } else if (value <= (int32_t)MPACK_UINT8_MAX) {
             MPACK_WRITE_ENCODED(mpack_encode_u8, MPACK_TAG_SIZE_U8, (uint8_t)value);
-        } else if (value <= MPACK_UINT16_MAX) {
+        } else if (value <= (int32_t)MPACK_UINT16_MAX) {
             MPACK_WRITE_ENCODED(mpack_encode_u16, MPACK_TAG_SIZE_U16, (uint16_t)value);
         } else {
             MPACK_WRITE_ENCODED(mpack_encode_u32, MPACK_TAG_SIZE_U32, (uint32_t)value);
