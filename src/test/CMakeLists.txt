@@ -670,6 +670,19 @@ if(BUILD_SERVER)
   add_test(NAME test_http_reqcap COMMAND test_http_reqcap)
   add_dependencies(test_http_reqcap static_test_lib static_lib)
 
+  # The loop thread never waits on a queue (aec5f2bce9: close from the HTTP
+  # read path; aacc293ad2: requests to the workers, vws_svr_send_irq), and a
+  # stop lets go a worker waiting on a full responses queue (e4420d3e9e). A
+  # real server, real connections, jobs run on the loop thread. #includes
+  # server.c.
+  add_executable(test_svr_loop_nowait test_svr_loop_nowait.c)
+  target_include_directories(test_svr_loop_nowait PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/.. ${PREFIX}/include)
+  target_link_libraries(test_svr_loop_nowait PRIVATE
+    static_test_lib static_lib ${OS_LIBS} -lm)
+  add_test(NAME test_svr_loop_nowait COMMAND test_svr_loop_nowait)
+  add_dependencies(test_svr_loop_nowait static_test_lib static_lib)
+
   # fd-adoption seam: vws_tcp_svr_run_adopt (no-listen mode) +
   # vws_tcp_svr_adopt (any-thread fd hand-off) + the FD_ADOPT drain arms.
   # #includes server.c (statics + isolated coverage); white-box cells drive

@@ -411,12 +411,11 @@ static void svr_adopt_fd(vws_tcp_svr* server, vws_sockfd_t fd);
  * refcounted free. A block whose data is a pointer to a message object
  * (VWS_SVR_STATE_WS_MSG: vws_msg*, VWS_SVR_STATE_HTTP: vws_http_msg*) has
  * that object freed with its own function first; a plain free of the pointer
- * releases the outer struct only and loses everything the message owns. All
- * other block types (IRQ and PEER_CONNECT included) pass through to
- * vws_svr_data_free unchanged. NOTE: queue_try_push is not routed here on
- * purpose -- it serves the requests queue only, which FD_ADOPT blocks never
- * ride, and both of its call sites (svr_client_read, and the resume of a
- * paused connection's stashed block) push plain byte blocks.
+ * releases the outer struct only and loses everything the message owns. A
+ * PEER_CONNECT block's data is a peer record owned by the peers table: it is
+ * left alone and only the block is released. All other block types (IRQ
+ * included) pass through to vws_svr_data_free unchanged. queue_try_push()
+ * discards through here too: it now carries every kind of request block.
  *
  * @param data The block to discard.
  */
@@ -525,13 +524,6 @@ static vws_svr_cnx* svr_cnx_new(vws_tcp_svr* s, uv_stream_t* c);
  * @ingroup ServerFunctions
  */
 static void svr_cnx_free(vws_svr_cnx* c);
-
-/**
- * @brief Actively close a client connection
- *
- * @param c The connection
- */
-static void svr_cnx_close(vws_tcp_svr* server, vws_cid_t c);
 
 /**
  * @brief Callback for client connection.
@@ -901,7 +893,10 @@ static void queue_destroy(vws_svr_queue* queue);
  */
 static void queue_push(vws_svr_queue* queue, vws_svr_data* data);
 static bool queue_try_push(vws_svr_queue* queue, vws_svr_data* data);
+static bool svr_cnx_submit(vws_svr_cnx* cnx, vws_svr_data* block);
 static void svr_resume_paused_reads(vws_tcp_svr* server);
+static void ws_svr_process_input(vws_svr_cnx* cnx);
+static bool ws_svr_read_resume(vws_svr_cnx* cnx);
 
 /**
  * @brief Pops data from the server queue.
@@ -1332,9 +1327,6 @@ void uv_thread(uv_async_t* handle)
                 server->peer_unrecoverable_cb(server, peer->info.cid);
             }
 
-            // Set to pending
-            peer->state = VWS_PEER_PENDING;
-
             // Create queue element
             vws_svr_data* block;
             block = vws_svr_data_own( server,
@@ -1345,8 +1337,19 @@ void uv_thread(uv_async_t* handle)
             // Flag as closed connection
             vws_set_flag(&block->flags, VWS_SVR_STATE_PEER_CONNECT);
 
-            // Queue request
-            queue_push(&server->requests, block);
+            // Queue request. This is the loop thread: never wait for room
+            // [aacc293ad2]. If the queue is full the peer stays CLOSED and the
+            // next pass (the 200 ms peer tick keeps running while a peer is
+            // offline) tries again.
+            if (queue_try_push(&server->requests, block) == true)
+            {
+                // Set to pending
+                peer->state = VWS_PEER_PENDING;
+            }
+            else
+            {
+                svr_data_dispose(block);
+            }
         }
 
         // NOTE: This code is very similar to vws_tcp_svr_inetd_run() but
@@ -1605,8 +1608,27 @@ static void svr_resume_paused_reads(vws_tcp_svr* server)
         cnx->read_paused = false;
         atomic_fetch_sub(&server->reads_paused, 1);
 
-        // Resume reading from this socket (unless it is closing).
-        if (uv_is_closing((uv_handle_t*)cnx->handle) == 0)
+        if (uv_is_closing((uv_handle_t*)cnx->handle) != 0)
+        {
+            continue;
+        }
+
+        // Input that was already buffered for this connection when it was
+        // paused comes first, in order: one read can hold several complete
+        // messages or pipelined requests, and the peer may send nothing more
+        // until they are answered. This may pause the connection again, or
+        // stop reading from it for good (a last reply, then the close).
+        bool restart = true;
+
+        if (server->on_read_resume != NULL)
+        {
+            restart = server->on_read_resume(cnx);
+        }
+
+        // Resume reading from this socket, unless that paused or closed it.
+        if ( restart == true &&
+             cnx->read_paused == false &&
+             uv_is_closing((uv_handle_t*)cnx->handle) == 0 )
         {
             uv_read_start(cnx->handle, svr_on_realloc, svr_on_read);
         }
@@ -1674,6 +1696,14 @@ static void svr_data_dispose(vws_svr_data* data)
     if (vws_is_flag(&data->flags, VWS_SVR_STATE_FD_ADOPT) && data->data != NULL)
     {
         svr_close_fd(*(vws_sockfd_t*)data->data);
+    }
+
+    // A PEER_CONNECT block points at a peer record that the peers table owns
+    // and frees. Only the block struct is ours.
+    if (vws_is_flag(&data->flags, VWS_SVR_STATE_PEER_CONNECT))
+    {
+        data->data = NULL;
+        data->size = 0;
     }
 
     // A request block that carries a message object. Such a block is made on
@@ -2128,7 +2158,9 @@ void vws_tcp_svr_stop(vws_tcp_svr* server)
     // when the queue mutex/cond are destroyed (UAF). Broadcasting responses.cond
     // here lets that producer observe VS_HALTING and exit through queue_push's
     // not-running arm (2893). Mirror of the requests broadcast; covers the
-    // failed_start join below too.
+    // failed_start join below too. [e4420d3e9e] This works only because the
+    // full-wait in queue_push() also tests the queue state; before that the
+    // woken producer found the queue still full and waited again.
     uv_mutex_lock(&server->responses.mutex);
     uv_cond_broadcast(&server->responses.cond);
     uv_mutex_unlock(&server->responses.mutex);
@@ -2311,6 +2343,14 @@ void vws_tcp_svr_inetd_stop(vws_tcp_svr* server)
     uv_mutex_lock(&server->requests.mutex);
     uv_cond_broadcast(&server->requests.cond);
     uv_mutex_unlock(&server->requests.mutex);
+
+    // Wake a worker that is waiting for room in the responses queue, as
+    // vws_tcp_svr_stop() does. uv_thread() below joins the workers on this
+    // thread, which is the only reader of that queue: a worker left waiting
+    // there would hold the join for ever [e4420d3e9e].
+    uv_mutex_lock(&server->responses.mutex);
+    uv_cond_broadcast(&server->responses.cond);
+    uv_mutex_unlock(&server->responses.mutex);
 
     // Wakeup the main event loop to shutdown main thread
     if (vws.tracelevel >= VT_SERVICE)
@@ -2538,6 +2578,7 @@ vws_tcp_svr* tcp_svr_ctor(vws_tcp_svr* svr, int nt, int backlog, int queue_size)
     svr->on_inetd_connect = svr_client_inetd_connect;
     svr->on_disconnect    = svr_client_disconnect;
     svr->on_read          = svr_client_read;
+    svr->on_read_resume   = NULL;
     svr->on_data_in       = svr_client_data_in;
     svr->on_data_out      = svr_client_data_out;
     svr->worker_ctor      = NULL;
@@ -2743,21 +2784,36 @@ void svr_client_read(vws_svr_cnx* c, ssize_t size, const uv_buf_t* buf)
     // Store reference to server
     data->server = c->server;
 
-    // Non-blocking hand-off. This runs on the
-    // REACTOR thread; the old blocking queue_push froze the whole reactor when
-    // the request queue was full (reproduced: harness_backpressure ROW-6). If
-    // the queue is full, apply read-side TCP flow control instead: uv_read_stop
-    // this socket (the kernel stops accepting from the peer), stash the one
-    // in-flight item, and mark the connection paused. A worker signals the
-    // reactor on drain, which pushes the pending item and resumes reads. The
-    // reactor never blocks; nothing is dropped.
-    if (queue_try_push(&server->requests, data) == false)
+    svr_cnx_submit(c, data);
+}
+
+// Hand one request block from a connection to the workers without waiting.
+// This runs on the REACTOR thread; a blocking queue_push froze the whole
+// reactor when the request queue was full (reproduced: harness_backpressure
+// ROW-6). If the queue is full, apply read-side TCP flow control instead:
+// uv_read_stop this socket (the kernel stops accepting from the peer), stash
+// the one in-flight item, and mark the connection paused. A worker signals the
+// reactor on drain, which pushes the pending item and resumes reads
+// (svr_resume_paused_reads). The reactor never blocks; nothing is dropped.
+//
+// Returns true if the block went to the queue. Returns false if the connection
+// is now paused: the caller must hand over nothing more for this connection
+// and leave its remaining input where it is until the resume. Loop thread only.
+static bool svr_cnx_submit(vws_svr_cnx* cnx, vws_svr_data* block)
+{
+    vws_tcp_svr* server = cnx->server;
+
+    if (queue_try_push(&server->requests, block) == true)
     {
-        uv_read_stop((uv_stream_t*)c->handle);
-        c->pending     = data;
-        c->read_paused = true;
-        atomic_fetch_add(&server->reads_paused, 1);
+        return true;
     }
+
+    uv_read_stop((uv_stream_t*)cnx->handle);
+    cnx->pending     = block;
+    cnx->read_paused = true;
+    atomic_fetch_add(&server->reads_paused, 1);
+
+    return false;
 }
 
 void svr_client_data_in(vws_svr_data* m, void* x)
@@ -2864,9 +2920,19 @@ void svr_client_data_out(vws_svr_data* data, void* x)
     // Write out to libuv
     if (uv_write(req, handle, &buf, 1, svr_on_write_complete) != 0)
     {
-        // Connection is closing/closed.
+        // Connection is closing/closed. A reply that was to close the
+        // connection once written (CLOSE_AFTER_WRITE) will never reach
+        // svr_on_write_complete(), so close here: otherwise nothing would.
+        bool close = vws_is_flag(&data->flags, VWS_SVR_STATE_CLOSE_AFTER_WRITE);
+        vws_tcp_svr* server = data->server;
+
         vws_svr_data_free(data);
         vws.free(req);
+
+        if (close == true)
+        {
+            vws_tcp_svr_uv_close(server, (uv_handle_t*)handle);
+        }
     }
 }
 
@@ -2946,7 +3012,9 @@ void svr_cnx_free(vws_svr_cnx* cnx)
         {
             if (cnx->pending != NULL)
             {
-                vws_svr_data_free(cnx->pending);
+                // Dispose, not free: the stashed block may carry a message
+                // object (WS_MSG, HTTP) that has its own free function.
+                svr_data_dispose(cnx->pending);
                 cnx->pending = NULL;
             }
 
@@ -2961,9 +3029,28 @@ void svr_cnx_free(vws_svr_cnx* cnx)
     }
 }
 
-void svr_cnx_close(vws_tcp_svr* server, vws_cid_t cid)
+// Close a connection from the loop thread, at once. The loop thread must never
+// close through vws_tcp_svr_close(): that queues a CLOSE block on the responses
+// queue with a blocking push, and the loop thread is the only reader of that
+// queue, so with the queue full it would wait on itself for ever. Loop thread
+// only.
+static void svr_cnx_close_now(vws_svr_cnx* cnx)
 {
-    vws_tcp_svr_close(server, cid);
+    vws_tcp_svr_uv_close(cnx->server, (uv_handle_t*)cnx->handle);
+}
+
+// Send one last reply to a connection and close it once the reply is on the
+// wire. Takes ownership of reply. Reading stops now, so nothing more the peer
+// sends is processed. The reply goes out through on_data_out() like any other;
+// svr_on_write_complete() closes the connection for a reply flagged
+// CLOSE_AFTER_WRITE, and svr_client_data_out() closes it at once if the write
+// cannot be started. Loop thread only.
+static void svr_cnx_reply_and_close(vws_svr_cnx* cnx, vws_svr_data* reply)
+{
+    uv_read_stop(cnx->handle);
+
+    vws_set_flag(&reply->flags, VWS_SVR_STATE_CLOSE_AFTER_WRITE);
+    cnx->server->on_data_out(reply, NULL);
 }
 
 //------------------------------------------------------------------------------
@@ -3277,7 +3364,12 @@ void queue_push(vws_svr_queue* queue, vws_svr_data* data)
 
     uv_mutex_lock(&queue->mutex);
 
-    while (queue->size == queue->capacity)
+    // Wait for room, but only while the queue is running. A stop sets the
+    // state and then broadcasts under this mutex; a pusher that tested only
+    // "full" woke, found the queue still full (nothing drains it once the
+    // loop has stopped) and waited again for ever, so the thread that joins
+    // the workers never returned [e4420d3e9e].
+    while (queue->size == queue->capacity && queue->state == VS_RUNNING)
     {
         uv_cond_wait(&queue->cond, &queue->mutex);
     }
@@ -3314,7 +3406,7 @@ static bool queue_try_push(vws_svr_queue* queue, vws_svr_data* data)
 {
     if (queue->state != VS_RUNNING)
     {
-        vws_svr_data_free(data);
+        svr_data_dispose(data);
         return true;   // consumed (dropped a not-running hand-off); no retry
     }
 
@@ -3323,7 +3415,7 @@ static bool queue_try_push(vws_svr_queue* queue, vws_svr_data* data)
     if (queue->state != VS_RUNNING)
     {
         uv_mutex_unlock(&queue->mutex);
-        vws_svr_data_free(data);
+        svr_data_dispose(data);
         return true;
     }
 
@@ -3413,8 +3505,10 @@ int ws_svr_on_http_read(vws_svr_cnx* cnx)
             // Flag this message as HTTP request
             vws_set_flag(&block->flags, VWS_SVR_STATE_HTTP);
 
-            // Queue request
-            queue_push(&cnx->server->requests, block);
+            // Queue request. Loop thread: never wait for room [aacc293ad2].
+            // If the queue is full the connection is paused with this request
+            // stashed; the caller sees read_paused and stops parsing.
+            svr_cnx_submit(cnx, block);
         }
         else
         {
@@ -3652,6 +3746,39 @@ void ws_svr_client_read(vws_svr_cnx* cnx, ssize_t size, const uv_buf_t* buf)
     // Free libuv memory
     vws.free(buf->base);
 
+    ws_svr_process_input(cnx);
+}
+
+// Resume of a connection that was paused because the request queue was full
+// (svr_resume_paused_reads): go on with the input that was already buffered.
+// Returns false if reading from the connection must not restart: the buffered
+// input ended in a last reply that closes the connection once it is written
+// (svr_cnx_reply_and_close), and the reply is still on its way out. Runs in
+// uv_thread()
+static bool ws_svr_read_resume(vws_svr_cnx* cnx)
+{
+    vws_cnx* c = (vws_cnx*)cnx->data;
+
+    // Before the upgrade an empty buffer means there is nothing to go on with
+    // (the parser must not be run on no input). After the upgrade complete
+    // messages may be waiting in the frame queue with the buffer empty.
+    if (cnx->upgraded == false && c->base.buffer->size == 0)
+    {
+        return true;
+    }
+
+    ws_svr_process_input(cnx);
+
+    return vws_is_flag(&c->flags, CNX_CLOSING) == false;
+}
+
+// Process whatever is buffered for the connection: HTTP requests before the
+// upgrade, WebSocket frames and messages after it. Runs in uv_thread()
+static void ws_svr_process_input(vws_svr_cnx* cnx)
+{
+    vws_svr* server = (vws_svr*)cnx->server;
+    vws_cnx* c      = (vws_cnx*)cnx->data;
+
     // If we are in HTTP mode
     if (cnx->upgraded == false)
     {
@@ -3689,11 +3816,17 @@ void ws_svr_client_read(vws_svr_cnx* cnx, ssize_t size, const uv_buf_t* buf)
                     vws_buffer_printf(http, "Content-Length: 0\r\n\r\n");
 
                     vws_svr_data* reply = vws_svr_data_new(cnx->server, cnx->cid, &http);
-                    cnx->server->on_data_out(reply, NULL);
                     vws_buffer_free(http);
+
+                    // The reply goes out first, then the connection closes.
+                    // Mark the connection: if this ran from a resume, the
+                    // resume must not restart reading (ws_svr_read_resume).
+                    vws_set_flag(&c->flags, CNX_CLOSING);
+                    svr_cnx_reply_and_close(cnx, reply);
+                    return;
                 }
 
-                svr_cnx_close(cnx->server, cnx->cid);
+                svr_cnx_close_now(cnx);
                 return;
             }
 
@@ -3719,7 +3852,7 @@ void ws_svr_client_read(vws_svr_cnx* cnx, ssize_t size, const uv_buf_t* buf)
                                llhttp_get_error_reason(cnx->http->parser) );
 
                     // Close connection
-                    svr_cnx_close(cnx->server, cnx->cid);
+                    svr_cnx_close_now(cnx);
 
                     return;
                 }
@@ -3752,6 +3885,15 @@ void ws_svr_client_read(vws_svr_cnx* cnx, ssize_t size, const uv_buf_t* buf)
                             // Allocate new message
                             cnx->http = vws_http_msg_new(HTTP_REQUEST);
 
+                            // The request queue was full and the connection
+                            // is paused with that request stashed. Anything
+                            // further in the buffer stays there, in order,
+                            // until the resume re-enters this parse.
+                            if (cnx->read_paused == true)
+                            {
+                                return;
+                            }
+
                             // A pipelining client may have written further
                             // requests into this same event's buffer. Serve
                             // any COMPLETE one now: re-enter the parse with
@@ -3767,13 +3909,13 @@ void ws_svr_client_read(vws_svr_cnx* cnx, ssize_t size, const uv_buf_t* buf)
                         if (rc == -1)
                         {
                             // We are not handling HTTP requests
-                            svr_cnx_close(cnx->server, cnx->cid);
+                            svr_cnx_close_now(cnx);
                         }
                     }
                     else
                     {
                         // We are not handling HTTP requests
-                        svr_cnx_close(cnx->server, cnx->cid);
+                        svr_cnx_close_now(cnx);
                     }
 
                     return;
@@ -3787,7 +3929,7 @@ void ws_svr_client_read(vws_svr_cnx* cnx, ssize_t size, const uv_buf_t* buf)
                     vws.error(VE_RT, "Error: missing sec-websocket-key");
 
                     // Close connection
-                    svr_cnx_close(cnx->server, cnx->cid);
+                    svr_cnx_close_now(cnx);
 
                     return;
                 }
@@ -3892,7 +4034,7 @@ void ws_svr_client_read(vws_svr_cnx* cnx, ssize_t size, const uv_buf_t* buf)
     // We are on the loop (uv) thread here -- svr_on_read is a libuv read
     // callback -- so close DIRECTLY through vws_tcp_svr_uv_close, exactly as the
     // heartbeat sweep does for a frozen peer (:1353). Do NOT route this through
-    // svr_cnx_close/vws_tcp_svr_send: that posts a CLOSE block onto the
+    // vws_tcp_svr_close/vws_tcp_svr_send: that posts a CLOSE block onto the
     // responses queue with a BLOCKING queue_push, and the loop thread is itself
     // the sole drainer of responses -- a full responses queue would then wedge
     // the whole server (the reason the sweep and the force-close path close
@@ -3904,31 +4046,35 @@ void ws_svr_client_read(vws_svr_cnx* cnx, ssize_t size, const uv_buf_t* buf)
         return;
     }
 
-    if (rc > 0)
+    // Process as many messages as possible. Not only when this call consumed
+    // bytes: on a resume the complete messages are already in the frame queue.
+    while (true)
     {
-        // Process as many messages as possible
-        while (true)
+        // Check for a complete message
+        vws_msg* wsm = vws_msg_pop(c);
+
+        if (wsm == NULL)
         {
-            // Check for a complete message
-            vws_msg* wsm = vws_msg_pop(c);
+            return;
+        }
 
-            if (wsm == NULL)
-            {
-                return;
-            }
+        // Pass message pointer in block
+        vws_svr_data* block;
+        block = vws_svr_data_own( cnx->server,
+                                  cnx->cid,
+                                  (ucstr)wsm,
+                                  sizeof(vws_msg*) );
 
-            // Pass message pointer in block
-            vws_svr_data* block;
-            block = vws_svr_data_own( cnx->server,
-                                      cnx->cid,
-                                      (ucstr)wsm,
-                                      sizeof(vws_msg*) );
+        // Say what data is, so a block that never reaches a worker is
+        // released with vws_msg_free() (svr_data_dispose).
+        vws_set_flag(&block->flags, VWS_SVR_STATE_WS_MSG);
 
-            // Say what data is, so a block that never reaches a worker is
-            // released with vws_msg_free() (svr_data_dispose).
-            vws_set_flag(&block->flags, VWS_SVR_STATE_WS_MSG);
-
-            queue_push(&cnx->server->requests, block);
+        // Loop thread: never wait for room [aacc293ad2]. If the queue is full
+        // the connection is paused with this message stashed; the complete
+        // messages behind it stay in the frame queue until the resume.
+        if (svr_cnx_submit(cnx, block) == false)
+        {
+            return;
         }
     }
 }
@@ -4115,6 +4261,7 @@ void ws_svr_ctor(vws_svr* server, int nt, int bl, int qs)
     server->base.on_connect    = ws_svr_client_connect;
     server->base.on_disconnect = ws_svr_client_disconnect;
     server->base.on_read       = ws_svr_client_read;
+    server->base.on_read_resume = ws_svr_read_resume;
     server->base.on_data_in    = ws_svr_client_data_in;
 
     // Message handling
@@ -4172,7 +4319,7 @@ int vws_svr_run(vws_svr* server, cstr host, int port)
     return vws_tcp_svr_run((vws_tcp_svr*)server, host, port);
 }
 
-void vws_svr_send_irq(vws_svr* s, vws_cid_t cid, void* data, size_t size)
+bool vws_svr_send_irq(vws_svr* s, vws_cid_t cid, void* data, size_t size)
 {
     vws_tcp_svr* svr = (vws_tcp_svr*)s;
 
@@ -4185,8 +4332,21 @@ void vws_svr_send_irq(vws_svr* s, vws_cid_t cid, void* data, size_t size)
     // Store reference to server
     block->server = svr;
 
-    // Put on queue
-    queue_push(&svr->requests, block);
+    // Put on queue. Never wait for room: an application calls this from its
+    // loop callback, on the loop thread, and a worker that waited here would be
+    // waiting for room in the queue that only workers empty [aacc293ad2].
+    if (queue_try_push(&svr->requests, block) == false)
+    {
+        // Full. Nothing was queued and data is still the caller's: release the
+        // block only.
+        block->data = NULL;
+        block->size = 0;
+        vws_svr_data_free(block);
+
+        return false;
+    }
+
+    return true;
 }
 
 //------------------------------------------------------------------------------

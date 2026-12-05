@@ -39,12 +39,23 @@ static const int WATCHDOG_SECONDS = 30;
 static char g_out[512];
 static size_t g_out_len = 0;
 
+// True if the last captured reply was flagged "close the connection once this
+// is written" (VWS_SVR_STATE_CLOSE_AFTER_WRITE).
+static bool g_out_close = false;
+
+// The connection under test has a real (initialized, never connected) handle:
+// the read path stops reading on it before it sends a final error reply
+// [aec5f2bce9], and that needs a handle libuv knows.
+static uv_loop_t g_loop;
+static uv_tcp_t  g_handle;
+
 static void capture_data_out(vws_svr_data* data, void* x)
 {
     (void)x;
     g_out_len = data->size < sizeof(g_out) - 1 ? data->size : sizeof(g_out) - 1;
     memcpy(g_out, data->data, g_out_len);
     g_out[g_out_len] = '\0';
+    g_out_close = vws_is_flag(&data->flags, VWS_SVR_STATE_CLOSE_AFTER_WRITE);
     vws_svr_data_free(data);
 }
 
@@ -70,7 +81,11 @@ static vws_svr* make_server(vws_svr_cnx* cnx, vws_cnx** cref)
     cnx->http     = vws_http_msg_new(HTTP_REQUEST);
     cnx->data     = (char*)c;
 
-    g_out_len = 0; g_out[0] = '\0';
+    uv_loop_init(&g_loop);
+    uv_tcp_init(&g_loop, &g_handle);
+    cnx->handle = (uv_stream_t*)&g_handle;
+
+    g_out_len = 0; g_out[0] = '\0'; g_out_close = false;
     *cref = c;
     return s;
 }
@@ -84,6 +99,11 @@ static void teardown(vws_svr* s, vws_cnx* c, vws_http_msg* keep_http)
         vws_svr_data_free(d);
     }
     if (keep_http != NULL) { vws_http_msg_free(keep_http); }
+
+    uv_close((uv_handle_t*)&g_handle, NULL);
+    uv_run(&g_loop, UV_RUN_DEFAULT);
+    uv_loop_close(&g_loop);
+
     vws_cnx_free(c);
     vws_tcp_svr_free((vws_tcp_svr*)s);
 }
@@ -110,7 +130,12 @@ CTEST(http_reqcap, url_cap)
     ASSERT_TRUE(strstr(g_out, "414") != NULL);
     ASSERT_TRUE(strstr(g_out, "URI Too Long") != NULL);
     ASSERT_TRUE(cnx.upgraded == false);
-    ASSERT_TRUE(s->base.responses.size >= 1);
+
+    // [aec5f2bce9] The close rides on the reply (closed once it is written);
+    // the loop thread queues nothing on the responses queue, which only it
+    // reads.
+    ASSERT_TRUE(g_out_close == true);
+    ASSERT_TRUE(s->base.responses.size == 0);
 
     teardown(s, c, cnx.http);
     alarm(0);
@@ -137,6 +162,8 @@ CTEST(http_reqcap, header_cap)
     ASSERT_TRUE(strstr(g_out, "431") != NULL);
     ASSERT_TRUE(strstr(g_out, "Request Header Fields Too Large") != NULL);
     ASSERT_TRUE(cnx.upgraded == false);
+    ASSERT_TRUE(g_out_close == true);
+    ASSERT_TRUE(s->base.responses.size == 0);
 
     teardown(s, c, cnx.http);
     alarm(0);
@@ -160,6 +187,8 @@ CTEST(http_reqcap, body_cap)
     ASSERT_TRUE(cnx.http->request_bytes > cnx.http->max_request_size);
     ASSERT_TRUE(strstr(g_out, "431") != NULL);
     ASSERT_TRUE(cnx.upgraded == false);
+    ASSERT_TRUE(g_out_close == true);
+    ASSERT_TRUE(s->base.responses.size == 0);
 
     teardown(s, c, cnx.http);
     alarm(0);
@@ -185,6 +214,7 @@ CTEST(http_reqcap, normal_upgrade)
     ASSERT_TRUE(strstr(g_out, "Switching Protocols") != NULL);
     ASSERT_TRUE(strstr(g_out, "414") == NULL);
     ASSERT_TRUE(strstr(g_out, "431") == NULL);
+    ASSERT_TRUE(g_out_close == false);
 
     // http freed on upgrade.
     teardown(s, c, NULL);

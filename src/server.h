@@ -543,6 +543,16 @@ typedef struct vws_thread_ctx
 typedef void (*vws_tcp_svr_connect)(vws_svr_cnx* c);
 
 /**
+ * @brief Callback for the resume of a connection that was paused because the
+ * request queue was full. Loop thread.
+ * @param c The connection
+ * @return true if reading from the connection may restart, false if the server
+ *   has stopped reading from it for good (it is sending a last reply and then
+ *   closes).
+ */
+typedef bool (*vws_tcp_svr_read_resume)(vws_svr_cnx* c);
+
+/**
  * @brief Callback for connection disconnection
  * @param c The connection structure
  */
@@ -738,6 +748,15 @@ typedef struct vws_tcp_svr
 
     /**< The peer timer */
     uv_timer_t* peer_timer;
+
+    /**< Optional callback, loop thread. Called when a connection that was
+     * paused because the request queue was full is resumed, after its stashed
+     * request has gone to the queue and before reading restarts: the server
+     * goes on with input it had already buffered for that connection. It may
+     * pause the connection again, and it returns false if reading must not
+     * restart. NULL (the plain TCP server): nothing is buffered, reading
+     * simply restarts. */
+    vws_tcp_svr_read_resume on_read_resume;
 } vws_tcp_svr;
 
 /**
@@ -1116,14 +1135,20 @@ vws_svr* vws_svr_new(int pool_size, int backlog, int queue_size);
 void vws_svr_free(vws_svr* s);
 
 /**
- * @brief Queues data for internal processing by worker pool
+ * @brief Queues data for internal processing by worker pool. Never waits: it
+ * may be called from any thread, the loop thread (a loop callback) included.
+ *
  * @param s The server
- * @param c The connection ID
- * @param d The user-defined data pointer
- * @param l The user-defined data size in bytes
- * @param x The user-defined context
+ * @param cid The connection ID
+ * @param data The user-defined data pointer
+ * @param size The user-defined data size in bytes
+ * @return true if the server took the data: it was queued for a worker, or
+ *   the server is stopping and it was discarded. false if the request queue is
+ *   full: nothing was queued, the data still belongs to the caller, and the
+ *   caller decides whether to try again later. The caller MUST test the
+ *   result; an IRQ that was not queued is never delivered.
  */
-void vws_svr_send_irq(vws_svr* s, vws_cid_t cid, void* data, size_t size);
+bool vws_svr_send_irq(vws_svr* s, vws_cid_t cid, void* data, size_t size);
 
 /**
  * @brief Starts a WebSocket server.
