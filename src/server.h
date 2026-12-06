@@ -208,6 +208,50 @@ uintptr_t address_pool_get(address_pool* pool, int64_t index);
  */
 void address_pool_remove(address_pool* pool, int64_t index);
 
+// Built-in defaults of the server limits below.
+// Each has a run-time setting on vws_tcp_svr; a setting of 0 means the default
+// here. No value switches a limit off.
+
+// Most connections in the server's table at one time (see
+// vws_tcp_svr.max_connections).
+#ifndef VWS_MAX_CONNECTIONS
+#define VWS_MAX_CONNECTIONS 10000u
+#endif
+
+// Descriptors kept back from the connection limit when it is lowered to fit
+// the process's descriptor limit (half the limit when the limit is under 512).
+#ifndef VWS_CONNECTIONS_FD_RESERVE
+#define VWS_CONNECTIONS_FD_RESERVE 256u
+#endif
+
+// Time (ms) for the headers of an HTTP request to be complete (see
+// vws_tcp_svr.http_header_timeout_ms).
+#ifndef VWS_HTTP_HEADER_TIMEOUT_MS
+#define VWS_HTTP_HEADER_TIMEOUT_MS 10000
+#endif
+
+// Time (ms) a kept-alive HTTP connection may stay idle between requests (see
+// vws_tcp_svr.http_idle_timeout_ms).
+#ifndef VWS_HTTP_IDLE_TIMEOUT_MS
+#define VWS_HTTP_IDLE_TIMEOUT_MS 60000
+#endif
+
+// Time (ms) for the body of an HTTP request to be complete, counted from the
+// end of its headers (see vws_tcp_svr.http_body_timeout_ms).
+#ifndef VWS_HTTP_BODY_TIMEOUT_MS
+#define VWS_HTTP_BODY_TIMEOUT_MS 30000
+#endif
+
+// Least time (ms) between two passes over the connections that are timed.
+#ifndef VWS_LIMIT_SWEEP_MS
+#define VWS_LIMIT_SWEEP_MS 200
+#endif
+
+// Values of vws_svr_cnx.http_phase
+#define VWS_HTTP_PHASE_NONE    0  /* between requests */
+#define VWS_HTTP_PHASE_HEADERS 1  /* request headers awaited or in progress */
+#define VWS_HTTP_PHASE_BODY    2  /* headers complete, body in progress */
+
 struct vws_svr_cnx;
 struct vws_svr;
 
@@ -251,7 +295,13 @@ typedef enum
     // the message with vws_msg_free() and not with a plain free of the struct,
     // which loses the message's buffer. VWS_SVR_STATE_HTTP says the same for a
     // vws_http_msg* payload.
-    VWS_SVR_STATE_WS_MSG = (1 << 20)
+    VWS_SVR_STATE_WS_MSG = (1 << 20),
+
+    // Set on an empty responses-queue vws_svr_data pushed by a worker when an
+    // HTTP request handler has returned: every reply the handler queued is
+    // ahead of it. The loop thread writes nothing for it; it counts the
+    // request as answered (vws_svr_cnx.http_open) and frees the block.
+    VWS_SVR_STATE_HTTP_DONE = (1 << 21)
 } vws_svr_state_flags_t;
 
 /** Connection ID. This is the index within the address pool that the
@@ -465,6 +515,16 @@ typedef struct vws_svr_cnx
     bool           read_paused;
     vws_svr_data*  pending;
 
+    /**< Clock state of a connection that has not upgraded (loop thread only;
+     * not looked at after the upgrade). http_phase is one of VWS_HTTP_PHASE_*.
+     * http_open counts the requests given to a worker whose handler has not
+     * yet returned. http_clock_ms (vws_now_ms) is: in HEADERS, when the phase
+     * began; in BODY, when the headers were complete; in NONE, since when the
+     * connection has been idle. */
+    uint8_t        http_phase;
+    uint32_t       http_open;
+    uint64_t       http_clock_ms;
+
 } vws_svr_cnx;
 
 /**
@@ -623,7 +683,9 @@ typedef struct vws_tcp_svr
     /**< Response queue */
     vws_svr_queue responses;
 
-    /**< Maximum connections allowed */
+    /**< Length of the listen queue (connections the kernel holds before they
+     * are accepted). Not a limit on accepted connections: that is
+     * max_connections. */
     int backlog;
 
     /**< Number of threads in the worker pool */
@@ -763,6 +825,57 @@ typedef struct vws_tcp_svr
      * values). New connections inherit this into cnx->max_message_frames on
      * accept. Default VWS_MAX_MESSAGE_FRAMES. */
     size_t max_message_frames;
+
+    /**< Most connections in the server's table at one time: accepted, adopted
+     * and outbound peer links together. At the limit a new connection is
+     * accepted and closed at once, and vws_tcp_svr_adopt() returns false;
+     * outbound peer links count but are never refused. 0 = the default
+     * VWS_MAX_CONNECTIONS. At run start the number in force is lowered to the
+     * process's descriptor limit minus a reserve when that is smaller (see
+     * connections_limit). */
+    size_t max_connections;
+
+    /**< Limits (ms) on a connection that has not upgraded, WebSocket server
+     * only. Header: from the accept (first request) or from the first byte of
+     * a later request until the request headers are complete; bytes arriving
+     * do not extend it. Idle: a kept-alive connection with no request in
+     * progress and no reply owed. Body: from the end of the headers until the
+     * body is complete. No clock runs while a worker computes a reply. A
+     * connection over a limit is closed with nothing sent. 0 (or less) = the
+     * defaults VWS_HTTP_HEADER_TIMEOUT_MS, VWS_HTTP_IDLE_TIMEOUT_MS,
+     * VWS_HTTP_BODY_TIMEOUT_MS. */
+    int http_header_timeout_ms;
+    int http_idle_timeout_ms;
+    int http_body_timeout_ms;
+
+    /**< Entries in the connection table now. Written by the loop thread only;
+     * read by vws_tcp_svr_adopt() on any thread. */
+    VWS_ATOMIC(uint32_t) connections;
+
+    /**< The connection limit in force, set once at run start from
+     * max_connections and the descriptor limit. 0 before that. */
+    size_t connections_limit;
+
+    /**< Connections refused at the limit since the last log line, and when
+     * that line was written (loop thread). */
+    uint64_t connections_refused;
+    uint64_t connections_refused_log_ms;
+
+    /**< Loop thread: when the next pass over the timed connections is due,
+     * and whether the last pass left a connection that is still timed (the
+     * tick stays armed while it is true). */
+    uint64_t limit_sweep_next_ms;
+    bool     limit_sweep_pending;
+
+    /**< Optional callback, loop thread: one pass over the connections that
+     * are timed, closing those over a limit. Returns true while any timed
+     * connection remains. NULL (the plain TCP server): nothing is timed. */
+    bool (*on_limit_sweep)(struct vws_tcp_svr* s, uint64_t now);
+
+    /**< Largest message and largest frame accepted before login. 0 = no
+     * separate limit before login (reserved). */
+    size_t unauth_max_message_size;
+    size_t unauth_max_frame_size;
 } vws_tcp_svr;
 
 /**

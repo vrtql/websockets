@@ -2605,6 +2605,22 @@ vws_tcp_svr* tcp_svr_ctor(vws_tcp_svr* svr, int nt, int backlog, int queue_size)
     svr->peer_unrecoverable_ms     = 60000;
     svr->peer_unrecoverable_cb     = NULL;
 
+    // Connection limit and pre-upgrade clocks: 0 is
+    // "the built-in default" for each setting.
+    svr->max_connections            = 0;
+    svr->http_header_timeout_ms     = 0;
+    svr->http_idle_timeout_ms       = 0;
+    svr->http_body_timeout_ms       = 0;
+    atomic_init(&svr->connections, 0);
+    svr->connections_limit          = 0;
+    svr->connections_refused        = 0;
+    svr->connections_refused_log_ms = 0;
+    svr->limit_sweep_next_ms        = 0;
+    svr->limit_sweep_pending        = false;
+    svr->on_limit_sweep             = NULL;
+    svr->unauth_max_message_size    = 0;
+    svr->unauth_max_frame_size      = 0;
+
     svr->loop             = (uv_loop_t*)vws.malloc(sizeof(uv_loop_t));
     svr->state            = VS_HALTED;
     svr->trace            = vws.tracelevel;
@@ -2950,6 +2966,11 @@ vws_svr_cnx* svr_cnx_new(vws_tcp_svr* s, uv_stream_t* handle)
     cnx->format      = VM_MPACK_FORMAT;
     cnx->read_paused = false;    // 
     cnx->pending     = NULL;
+
+    // The header clock of the first request runs from here.
+    cnx->http_phase    = VWS_HTTP_PHASE_HEADERS;
+    cnx->http_open     = 0;
+    cnx->http_clock_ms = vws_now_ms();
 
     vws_cid_clear(&cnx->cid);
 
