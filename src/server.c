@@ -3528,6 +3528,27 @@ int ws_svr_on_http_read(vws_svr_cnx* cnx)
     return 0;
 }
 
+// Serialize a server-to-client frame. RFC 6455 5.1: a server must not mask
+// the frames it sends, while vws_frame_new (and the vws_generate_* builders
+// on top of it) produce masked client frames. Every reply the server builds
+// in ws_svr_process_frame goes through here. vws_serialize consumes the
+// frame; with no mask it has no RAND_bytes failure arm.
+static vws_buffer* svr_reply_frame(ucstr data, size_t size, unsigned char opcode)
+{
+    vws_frame* f = vws_frame_new(data, size, opcode);
+    f->mask      = 0;
+
+    return vws_serialize(f);
+}
+
+// Server-to-client CLOSE frame carrying a status code (network byte order).
+static vws_buffer* svr_reply_close(int16_t code)
+{
+    int16_t data = htons(code);
+
+    return svr_reply_frame((ucstr)&data, sizeof(data), CLOSE_FRAME);
+}
+
 void ws_svr_process_frame(vws_cnx* c, vws_frame* f)
 {
     vws_svr_cnx* cnx = (vws_svr_cnx*)c->data;
@@ -3546,8 +3567,8 @@ void ws_svr_process_frame(vws_cnx* c, vws_frame* f)
     {
         case CLOSE_FRAME:
         {
-            // Build the response frame
-            vws_buffer* buffer = vws_generate_close_frame();
+            // Build the response frame (unmasked: server to client)
+            vws_buffer* buffer = svr_reply_close(WS_CLOSE_NORMAL);
 
             // [vws SV2] Write the reply DIRECTLY via on_data_out, not through
             // vws_tcp_svr_send. ws_svr_process_frame runs on the loop (reactor)
@@ -3597,8 +3618,7 @@ void ws_svr_process_frame(vws_cnx* c, vws_frame* f)
             // and drop the frame (same shape as the 1009 arm below).
             if ((f->opcode == CONTINUATION_FRAME) != c->msg_open)
             {
-                vws_buffer* buffer =
-                    vws_generate_close_frame_code(WS_CLOSE_PROTOCOL_ERROR);
+                vws_buffer* buffer = svr_reply_close(WS_CLOSE_PROTOCOL_ERROR);
                 vws_svr_data* response =
                     vws_svr_data_new(cnx->server, cnx->cid, &buffer);
                 // [vws SV2] Loop-thread direct write -- see the CLOSE_FRAME arm.
@@ -3632,8 +3652,7 @@ void ws_svr_process_frame(vws_cnx* c, vws_frame* f)
             }
             if (c->msg_bytes > reassembly_cap)
             {
-                vws_buffer* buffer =
-                    vws_generate_close_frame_code(WS_CLOSE_TOO_BIG);
+                vws_buffer* buffer = svr_reply_close(WS_CLOSE_TOO_BIG);
                 vws_svr_data* response =
                     vws_svr_data_new(cnx->server, cnx->cid, &buffer);
                 // [vws SV2] Loop-thread direct write -- see the CLOSE_FRAME arm.
@@ -3663,8 +3682,9 @@ void ws_svr_process_frame(vws_cnx* c, vws_frame* f)
 
         case PING_FRAME:
         {
-            // Generate the PONG response
-            vws_buffer* buffer = vws_generate_pong_frame(f->data, f->size);
+            // Generate the PONG response (unmasked: server to client)
+            vws_buffer* buffer =
+                svr_reply_frame(f->data, (size_t)f->size, PONG_FRAME);
 
             // [vws SV2] Loop-thread direct write -- see the CLOSE_FRAME arm.
             vws_svr_data* response;

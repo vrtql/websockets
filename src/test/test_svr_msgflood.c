@@ -542,6 +542,164 @@ CTEST(svr_msgflood, unmasked_text_accepted)
     alarm(0);
 }
 
+//------------------------------------------------------------------------------
+// Server replies are unmasked (RFC 6455 5.1: a server must not mask the frames
+// it sends). The checks read the bytes the server hands to on_data_out
+// directly: vws_deserialize decodes masked and unmasked frames alike, so it
+// cannot tell them apart. An unmasked frame with a payload under 126 bytes is
+// exactly 2 header bytes + payload; a masked one has the mask bit (0x80 of
+// byte 1) set and 4 more bytes for the masking key.
+//------------------------------------------------------------------------------
+
+// Assert the server sent exactly one block and that it is, byte for byte,
+// the unmasked frame @p exp (byte 0 whole: FIN, RSV and opcode).
+#define ASSERT_CAPTURED_UNMASKED(exp)                                      \
+    do                                                                     \
+    {                                                                      \
+        ASSERT_EQUAL(1, captured_count);                                   \
+        ASSERT_EQUAL((int)sizeof(exp), (int)captured_size);                \
+        ASSERT_TRUE(memcmp(captured_data, (exp), sizeof(exp)) == 0);       \
+    } while (0)
+
+// CLOSE from the client: the echo is 88 02 03 E8 (1000, unmasked).
+CTEST(svr_msgflood, svr_close_echo_unmasked)
+{
+    alarm(WATCHDOG_SECONDS);
+
+    vws_tcp_svr* s = vws_tcp_svr_new(2, 0, 0);
+    ASSERT_TRUE(s != NULL);
+    vws_svr_cnx svr_cnx;
+    vws_cnx* c = make_server_cnx(s, &svr_cnx);
+    capture_reset();
+    s->on_data_out = capture_data_out;
+
+    const unsigned char code[] = { 0x03, 0xE8 };
+    feed(c, code, sizeof(code), CLOSE_FRAME, 1);
+
+    const unsigned char exp[] = { 0x88, 0x02, 0x03, 0xE8 };
+    ASSERT_CAPTURED_UNMASKED(exp);
+
+    drain_and_free(c, s);
+    alarm(0);
+}
+
+// Fragment-order violation (bare CONTINUATION): 88 02 03 EA (1002, unmasked).
+CTEST(svr_msgflood, svr_close_1002_unmasked)
+{
+    alarm(WATCHDOG_SECONDS);
+
+    vws_tcp_svr* s = vws_tcp_svr_new(2, 0, 0);
+    ASSERT_TRUE(s != NULL);
+    vws_svr_cnx svr_cnx;
+    vws_cnx* c = make_server_cnx(s, &svr_cnx);
+    capture_reset();
+    s->on_data_out = capture_data_out;
+
+    feed(c, (const unsigned char*)"\xBB", 1, CONTINUATION_FRAME, 1);
+
+    const unsigned char exp[] = { 0x88, 0x02, 0x03, 0xEA };
+    ASSERT_CAPTURED_UNMASKED(exp);
+    ASSERT_TRUE((c->flags & CNX_CLOSING) != 0);
+
+    drain_and_free(c, s);
+    alarm(0);
+}
+
+// Message over the per-connection cap (lowered to 16 bytes so the cell stays
+// cheap): 88 02 03 F1 (1009, unmasked).
+CTEST(svr_msgflood, svr_close_1009_unmasked)
+{
+    alarm(WATCHDOG_SECONDS);
+
+    vws_tcp_svr* s = vws_tcp_svr_new(2, 0, 0);
+    ASSERT_TRUE(s != NULL);
+    vws_svr_cnx svr_cnx;
+    vws_cnx* c = make_server_cnx(s, &svr_cnx);
+    capture_reset();
+    s->on_data_out = capture_data_out;
+
+    c->max_message_size = 16;
+
+    unsigned char buf[17];
+    memset(buf, 0xCD, sizeof(buf));
+    feed(c, buf, sizeof(buf), BINARY_FRAME, 0);
+
+    const unsigned char exp[] = { 0x88, 0x02, 0x03, 0xF1 };
+    ASSERT_CAPTURED_UNMASKED(exp);
+    ASSERT_TRUE((c->flags & CNX_CLOSING) != 0);
+
+    drain_and_free(c, s);
+    alarm(0);
+}
+
+// PING "hi": the PONG is 8A 02 68 69 (payload echoed, unmasked).
+CTEST(svr_msgflood, svr_pong_unmasked)
+{
+    alarm(WATCHDOG_SECONDS);
+
+    vws_tcp_svr* s = vws_tcp_svr_new(2, 0, 0);
+    ASSERT_TRUE(s != NULL);
+    vws_svr_cnx svr_cnx;
+    vws_cnx* c = make_server_cnx(s, &svr_cnx);
+    capture_reset();
+    s->on_data_out = capture_data_out;
+
+    feed(c, (const unsigned char*)"hi", 2, PING_FRAME, 1);
+
+    const unsigned char exp[] = { 0x8A, 0x02, 0x68, 0x69 };
+    ASSERT_CAPTURED_UNMASKED(exp);
+    ASSERT_TRUE((c->flags & CNX_CLOSING) == 0);
+
+    drain_and_free(c, s);
+    alarm(0);
+}
+
+// PING with an empty payload: the PONG is 8A 00.
+CTEST(svr_msgflood, svr_pong_empty_unmasked)
+{
+    alarm(WATCHDOG_SECONDS);
+
+    vws_tcp_svr* s = vws_tcp_svr_new(2, 0, 0);
+    ASSERT_TRUE(s != NULL);
+    vws_svr_cnx svr_cnx;
+    vws_cnx* c = make_server_cnx(s, &svr_cnx);
+    capture_reset();
+    s->on_data_out = capture_data_out;
+
+    feed(c, NULL, 0, PING_FRAME, 1);
+
+    const unsigned char exp[] = { 0x8A, 0x00 };
+    ASSERT_CAPTURED_UNMASKED(exp);
+
+    drain_and_free(c, s);
+    alarm(0);
+}
+
+// PING "hi" through the real ingress (masked client frame, key 00 00 00 00):
+// the PONG is 8A 02 68 69.
+CTEST(svr_msgflood, svr_ingress_ping_unmasked)
+{
+    alarm(WATCHDOG_SECONDS);
+
+    vws_tcp_svr* s = vws_tcp_svr_new(2, 0, 0);
+    ASSERT_TRUE(s != NULL);
+    vws_svr_cnx svr_cnx;
+    vws_cnx* c = make_server_cnx(s, &svr_cnx);
+    capture_reset();
+    s->on_data_out = capture_data_out;
+
+    unsigned char bytes[] = { 0x89, 0x82, 0x00, 0x00, 0x00, 0x00, 'h', 'i' };
+    ssize_t rc = ingress_bytes(c, bytes, sizeof(bytes));
+    ASSERT_TRUE(rc >= 0);
+
+    const unsigned char exp[] = { 0x8A, 0x02, 0x68, 0x69 };
+    ASSERT_CAPTURED_UNMASKED(exp);
+    ASSERT_TRUE((c->flags & CNX_CLOSING) == 0);
+
+    drain_and_free(c, s);
+    alarm(0);
+}
+
 int main(int argc, const char* argv[])
 {
     return ctest_main(argc, argv);

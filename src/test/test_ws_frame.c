@@ -1122,6 +1122,111 @@ static void* watchdog_thread(void* arg)
     return NULL;
 }
 
+//------------------------------------------------------------------------------
+// Client frames stay masked (RFC 6455 5.1: a client must mask every frame it
+// sends). The checks read the written bytes directly.
+//------------------------------------------------------------------------------
+
+// Unmask the payload of a masked frame with a 7-bit length into @p out.
+// Returns the payload length, or -1 when the frame is not masked or short.
+static int masked_payload(const unsigned char* b, size_t n,
+                          unsigned char* out, size_t cap)
+{
+    if (n < 2 || (b[1] & 0x80) == 0)
+    {
+        return -1;
+    }
+
+    size_t len = b[1] & 0x7F;
+
+    if (len > 125 || n != 2 + 4 + len || len > cap)
+    {
+        return -1;
+    }
+
+    for (size_t i = 0; i < len; i++)
+    {
+        out[i] = b[6 + i] ^ b[2 + (i % 4)];
+    }
+
+    return (int)len;
+}
+
+// A server PING (89 02 "hi", unmasked) to a client: the client's PONG is
+// masked (8A 82 <key> <payload>) and carries "hi".
+CTEST(ws, client_pong_stays_masked)
+{
+    unsigned char out[8];
+
+    static const unsigned char ping[] = { 0x89, 0x02, 'h', 'i' };
+
+    int fds[2];
+    vws_msg* m = NULL;
+    vws_cnx* c = wire_feed(fds, ping, sizeof(ping), &m);
+    ASSERT_NOT_NULL(c);
+    ASSERT_NULL(m);
+
+    ASSERT_NOT_NULL(g_last_write);
+    ASSERT_TRUE(g_last_write_size >= 2);
+    ASSERT_EQUAL(0x8A, (int)g_last_write[0]);
+    ASSERT_TRUE((g_last_write[1] & 0x80) != 0);              // mask bit
+    ASSERT_EQUAL(2 + 4 + 2, (int)g_last_write_size);
+    ASSERT_EQUAL(2, masked_payload(g_last_write, g_last_write_size,
+                                   out, sizeof(out)));
+    ASSERT_DATA((const unsigned char*)"hi", 2, out, 2);
+
+    wire_done(fds, c, m);
+}
+
+// The client's own CLOSE (vws_disconnect) is masked (88 82 <key> <code>) and
+// carries 1000.
+CTEST(ws, client_close_stays_masked)
+{
+    unsigned char out[8];
+
+    int fds[2];
+    vws_cnx* c = wire_cnx(fds);
+    ASSERT_NOT_NULL(c);
+
+    last_write_reset();
+    vws_disconnect(c);
+
+    ASSERT_NOT_NULL(g_last_write);
+    ASSERT_TRUE(g_last_write_size >= 2);
+    ASSERT_EQUAL(0x88, (int)g_last_write[0]);
+    ASSERT_TRUE((g_last_write[1] & 0x80) != 0);              // mask bit
+    ASSERT_EQUAL(2 + 4 + 2, (int)g_last_write_size);
+    ASSERT_EQUAL(2, masked_payload(g_last_write, g_last_write_size,
+                                   out, sizeof(out)));
+    const unsigned char normal[] = { 0x03, 0xE8 };
+    ASSERT_DATA(normal, 2, out, 2);
+
+    wire_done(fds, c, NULL);
+}
+
+// The public frame builders produce masked (client) frames.
+CTEST(ws, generators_masked)
+{
+    unsigned char out[8];
+
+    vws_buffer* close = vws_generate_close_frame_code(WS_CLOSE_TOO_BIG);
+    ASSERT_NOT_NULL(close);
+    ASSERT_EQUAL(0x88, (int)close->data[0]);
+    ASSERT_TRUE((close->data[1] & 0x80) != 0);               // mask bit
+    ASSERT_EQUAL(2, masked_payload(close->data, close->size, out, sizeof(out)));
+    const unsigned char too_big[] = { 0x03, 0xF1 };
+    ASSERT_DATA(too_big, 2, out, 2);
+    vws_buffer_free(close);
+
+    vws_buffer* pong = vws_generate_pong_frame((ucstr)"ping", 4);
+    ASSERT_NOT_NULL(pong);
+    ASSERT_EQUAL(0x8A, (int)pong->data[0]);
+    ASSERT_TRUE((pong->data[1] & 0x80) != 0);                // mask bit
+    ASSERT_EQUAL(4, masked_payload(pong->data, pong->size, out, sizeof(out)));
+    ASSERT_DATA((const unsigned char*)"ping", 4, out, 4);
+    vws_buffer_free(pong);
+}
+
 int main(int argc, const char* argv[])
 {
     pthread_t watch;
