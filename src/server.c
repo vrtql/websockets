@@ -3589,6 +3589,30 @@ void ws_svr_process_frame(vws_cnx* c, vws_frame* f)
         case BINARY_FRAME:
         case CONTINUATION_FRAME:
         {
+            // Fragment order (RFC 6455 5.4, twin of websocket.c
+            // process_frame): a CONTINUATION needs an open message, and a
+            // TEXT/BINARY may not start while one is open. Otherwise frames of
+            // different messages would be assembled into one. Send a 1002
+            // (Protocol Error) close to the client, flag the connection closing
+            // and drop the frame (same shape as the 1009 arm below).
+            if ((f->opcode == CONTINUATION_FRAME) != c->msg_open)
+            {
+                vws_buffer* buffer =
+                    vws_generate_close_frame_code(WS_CLOSE_PROTOCOL_ERROR);
+                vws_svr_data* response =
+                    vws_svr_data_new(cnx->server, cnx->cid, &buffer);
+                // [vws SV2] Loop-thread direct write -- see the CLOSE_FRAME arm.
+                cnx->server->on_data_out(response, NULL);
+                vws_buffer_free(buffer);
+
+                vws_set_flag(&c->flags, CNX_CLOSING);
+                vws_frame_free(f);
+                c->msg_bytes = 0;
+                c->msg_open  = false;
+
+                break;
+            }
+
             // Bound the in-progress reassembled message (twin of
             // websocket.c process_frame). Accumulate the queued frame bytes; if
             // this message's aggregate exceeds the cap, send a 1009 (Message Too
@@ -3619,12 +3643,14 @@ void ws_svr_process_frame(vws_cnx* c, vws_frame* f)
                 vws_set_flag(&c->flags, CNX_CLOSING);
                 vws_frame_free(f);
                 c->msg_bytes = 0;
+                c->msg_open  = false;
 
                 break;
             }
 
             // Add to queue
             sc_queue_add_first(&c->queue, f);
+            c->msg_open = (f->fin == 0);
 
             // Message complete: reset the aggregate for the next message.
             if (f->fin == 1)

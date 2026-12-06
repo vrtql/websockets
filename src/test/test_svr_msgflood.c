@@ -109,7 +109,7 @@ CTEST(svr_msgflood, cap_enforced)
     memset(buf, 0xCD, chunk);
     for (int i = 0; i < 65; i++)
     {
-        feed(c, buf, chunk, CONTINUATION_FRAME, 0);
+        feed(c, buf, chunk, i == 0 ? BINARY_FRAME : CONTINUATION_FRAME, 0);
     }
     vws.free(buf);
 
@@ -176,6 +176,189 @@ CTEST(svr_msgflood, under_cap_control)
     vws_cnx_free(c);
     vws_tcp_svr_free(s);
 
+    alarm(0);
+}
+
+//------------------------------------------------------------------------------
+// fragment order: a CONTINUATION needs an open message; a TEXT/BINARY may not
+// start while one is open. Otherwise the client is sent a 1002 close.
+//------------------------------------------------------------------------------
+
+static void capture_reset(void)
+{
+    vws.free(captured_data);
+    captured_data  = NULL;
+    captured_size  = 0;
+    captured_count = 0;
+}
+
+// Opcode of the first captured frame, or -1 if nothing was captured, -2 if it
+// does not parse. *code gets the close code for a CLOSE frame.
+static int captured_opcode(int* code)
+{
+    *code = -1;
+
+    if (captured_data == NULL)
+    {
+        return -1;
+    }
+
+    vws_frame f;
+    memset(&f, 0, sizeof(f));
+    size_t consumed = 0;
+
+    if (vws_deserialize(captured_data, captured_size, &f, &consumed)
+        != FRAME_COMPLETE)
+    {
+        vws.free(f.data);
+        return -2;
+    }
+
+    if (f.opcode == CLOSE_FRAME && f.size >= 2)
+    {
+        *code = (int)(int16_t)ntohs(*(uint16_t*)f.data);
+    }
+
+    int oc = f.opcode;
+    vws.free(f.data);
+    return oc;
+}
+
+static void drain_and_free(vws_cnx* c, vws_tcp_svr* s)
+{
+    vws_frame* f;
+    while (sc_queue_size(&c->queue) > 0)
+    {
+        f = sc_queue_del_last(&c->queue);
+        vws_frame_free(f);
+    }
+    vws_cnx_free(c);
+    vws_tcp_svr_free(s);
+    capture_reset();
+}
+
+CTEST(svr_msgflood, frag_new_data_while_open)
+{
+    alarm(WATCHDOG_SECONDS);
+
+    vws_tcp_svr* s = vws_tcp_svr_new(2, 0, 0);
+    ASSERT_TRUE(s != NULL);
+    vws_svr_cnx svr_cnx;
+    vws_cnx* c = make_server_cnx(s, &svr_cnx);
+    capture_reset();
+    s->on_data_out = capture_data_out;
+
+    feed(c, (const unsigned char*)"\xAA", 1, BINARY_FRAME, 0);
+    feed(c, (const unsigned char*)"\xBB", 1, TEXT_FRAME,   1);
+
+    int code = 0;
+    ASSERT_TRUE(captured_count >= 1);
+    ASSERT_EQUAL(CLOSE_FRAME, captured_opcode(&code));
+    ASSERT_EQUAL(WS_CLOSE_PROTOCOL_ERROR, code);
+    ASSERT_TRUE((c->flags & CNX_CLOSING) != 0);
+    ASSERT_EQUAL(1, (int)sc_queue_size(&c->queue));
+    vws_msg* m = vws_msg_pop(c);
+    if (m != NULL)
+    {
+        printf("frag_new_data_while_open: opcode=%d size=%d\n",
+               (int)m->opcode, (int)m->data->size);
+        vws_msg_free(m);
+    }
+    ASSERT_TRUE(m == NULL);
+
+    drain_and_free(c, s);
+    alarm(0);
+}
+
+CTEST(svr_msgflood, frag_bare_continuation)
+{
+    alarm(WATCHDOG_SECONDS);
+
+    vws_tcp_svr* s = vws_tcp_svr_new(2, 0, 0);
+    ASSERT_TRUE(s != NULL);
+    vws_svr_cnx svr_cnx;
+    vws_cnx* c = make_server_cnx(s, &svr_cnx);
+    capture_reset();
+    s->on_data_out = capture_data_out;
+
+    feed(c, (const unsigned char*)"\xBB", 1, CONTINUATION_FRAME, 1);
+
+    int code = 0;
+    ASSERT_TRUE(captured_count >= 1);
+    ASSERT_EQUAL(CLOSE_FRAME, captured_opcode(&code));
+    ASSERT_EQUAL(WS_CLOSE_PROTOCOL_ERROR, code);
+    ASSERT_TRUE((c->flags & CNX_CLOSING) != 0);
+    ASSERT_EQUAL(0, (int)sc_queue_size(&c->queue));
+
+    drain_and_free(c, s);
+    alarm(0);
+}
+
+CTEST(svr_msgflood, frag_fragmented_then_new)
+{
+    alarm(WATCHDOG_SECONDS);
+
+    vws_tcp_svr* s = vws_tcp_svr_new(2, 0, 0);
+    ASSERT_TRUE(s != NULL);
+    vws_svr_cnx svr_cnx;
+    vws_cnx* c = make_server_cnx(s, &svr_cnx);
+    capture_reset();
+    s->on_data_out = capture_data_out;
+
+    feed(c, (const unsigned char*)"aa", 2, TEXT_FRAME,         0);
+    feed(c, (const unsigned char*)"bb", 2, CONTINUATION_FRAME, 1);
+    feed(c, (const unsigned char*)"cc", 2, BINARY_FRAME,       1);
+
+    ASSERT_EQUAL(0, captured_count);
+    ASSERT_TRUE((c->flags & CNX_CLOSING) == 0);
+
+    vws_msg* m1 = vws_msg_pop(c);
+    ASSERT_TRUE(m1 != NULL);
+    ASSERT_EQUAL(TEXT_FRAME, m1->opcode);
+    ASSERT_DATA((const unsigned char*)"aabb", 4, m1->data->data, m1->data->size);
+    vws_msg_free(m1);
+
+    vws_msg* m2 = vws_msg_pop(c);
+    ASSERT_TRUE(m2 != NULL);
+    ASSERT_EQUAL(BINARY_FRAME, m2->opcode);
+    ASSERT_DATA((const unsigned char*)"cc", 2, m2->data->data, m2->data->size);
+    vws_msg_free(m2);
+
+    drain_and_free(c, s);
+    alarm(0);
+}
+
+CTEST(svr_msgflood, frag_control_frame_inside)
+{
+    alarm(WATCHDOG_SECONDS);
+
+    vws_tcp_svr* s = vws_tcp_svr_new(2, 0, 0);
+    ASSERT_TRUE(s != NULL);
+    vws_svr_cnx svr_cnx;
+    vws_cnx* c = make_server_cnx(s, &svr_cnx);
+    capture_reset();
+    s->on_data_out = capture_data_out;
+
+    feed(c, (const unsigned char*)"AA", 2, TEXT_FRAME,         0);
+    feed(c, (const unsigned char*)"P",  1, PING_FRAME,         1);
+    feed(c, (const unsigned char*)"BB", 2, CONTINUATION_FRAME, 1);
+
+    ASSERT_TRUE((c->flags & CNX_CLOSING) == 0);
+
+    // The PING's PONG may be captured; nothing captured may be a CLOSE.
+    int code = 0;
+    if (captured_count > 0)
+    {
+        ASSERT_TRUE(captured_opcode(&code) != CLOSE_FRAME);
+    }
+
+    vws_msg* m = vws_msg_pop(c);
+    ASSERT_TRUE(m != NULL);
+    ASSERT_EQUAL(TEXT_FRAME, m->opcode);
+    ASSERT_DATA((const unsigned char*)"AABB", 4, m->data->data, m->data->size);
+    vws_msg_free(m);
+
+    drain_and_free(c, s);
     alarm(0);
 }
 

@@ -28,6 +28,9 @@
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <stdlib.h>
+#include <string.h>
+#include <arpa/inet.h>
 
 //------------------------------------------------------------------------------
 // One-shot fault injection
@@ -47,11 +50,28 @@ int __wrap_RAND_bytes(unsigned char* buf, int num)
 }
 
 // process_frame sends CLOSE/PING responses via vws_socket_write -> wrap it so
-// no live socket is needed (echo the size).
+// no live socket is needed (echo the size). A copy of the last write is kept
+// so a cell can check the close frame that was sent.
 static int g_disc_after_write = 0;
+static unsigned char* g_last_write = NULL;
+static size_t g_last_write_size    = 0;
+
+static void last_write_reset(void)
+{
+    free(g_last_write);
+    g_last_write      = NULL;
+    g_last_write_size = 0;
+}
+
 ssize_t __wrap_vws_socket_write(vws_socket* s, ucstr data, size_t size)
 {
-    (void)data;
+    last_write_reset();
+    if (data != NULL && size > 0)
+    {
+        g_last_write = (unsigned char*)malloc(size);
+        memcpy(g_last_write, data, size);
+        g_last_write_size = size;
+    }
     if (g_disc_after_write) { g_disc_after_write = 0; s->sockfd = -1; }
     return (ssize_t)size;
 }
@@ -243,7 +263,9 @@ CTEST(ws, process_frame_data)
     // TEXT/BINARY/CONTINUATION are queued.
     process_frame(c, vws_frame_new((ucstr)"a", 1, TEXT_FRAME));
     ASSERT_EQUAL(1, (int)sc_queue_size(&c->queue));
-    process_frame(c, vws_frame_new((ucstr)"b", 1, BINARY_FRAME));
+    vws_frame* fb = vws_frame_new((ucstr)"b", 1, BINARY_FRAME);
+    fb->fin = 0;
+    process_frame(c, fb);
     process_frame(c, vws_frame_new((ucstr)"c", 1, CONTINUATION_FRAME));
     ASSERT_EQUAL(3, (int)sc_queue_size(&c->queue));
 
@@ -350,6 +372,299 @@ CTEST(ws, msg_pop_fragmented)
     ASSERT_EQUAL(TEXT_FRAME, m->opcode);    // opcode from the first frame
     ASSERT_EQUAL(6, (int)m->data->size);    // aa+bb+cc
     vws_msg_free(m);
+    vws_cnx_free(c);
+}
+
+//------------------------------------------------------------------------------
+// fragment order: a CONTINUATION needs an open message; a TEXT/BINARY may not
+// start while one is open. Otherwise the connection is failed with a 1002.
+//------------------------------------------------------------------------------
+
+// Close code of the last frame written through the wrap: the code, or -1 if
+// nothing was written, -2 if it does not parse, -3 if it is not a CLOSE.
+static int last_write_close_code(void)
+{
+    if (g_last_write == NULL)
+    {
+        return -1;
+    }
+
+    vws_frame f;
+    memset(&f, 0, sizeof(f));
+    size_t consumed = 0;
+
+    if (vws_deserialize(g_last_write, g_last_write_size, &f, &consumed)
+        != FRAME_COMPLETE)
+    {
+        vws.free(f.data);
+        return -2;
+    }
+
+    int code = -3;
+    if (f.opcode == CLOSE_FRAME && f.size >= 2)
+    {
+        code = (int)(int16_t)ntohs(*(uint16_t*)f.data);
+    }
+
+    vws.free(f.data);
+    return code;
+}
+
+static vws_frame* frame_fin(cstr data, size_t size, unsigned char oc, int fin)
+{
+    vws_frame* f = vws_frame_new((ucstr)data, size, oc);
+    f->fin       = fin;
+    return f;
+}
+
+// A cnx on one end of a socketpair; bytes written to fds[1] are its input.
+static vws_cnx* wire_cnx(int fds[2])
+{
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0)
+    {
+        return NULL;
+    }
+
+    vws_cnx* c     = vws_cnx_new();
+    c->base.sockfd = fds[0];
+    vws_socket_set_timeout(&c->base, 1);
+    return c;
+}
+
+CTEST(ws, frag_new_data_while_open)
+{
+    vws_cnx* c = vws_cnx_new();
+
+    process_frame(c, frame_fin("AA", 2, TEXT_FRAME, 0));
+    process_frame(c, frame_fin("BB", 2, TEXT_FRAME, 1));
+
+    ASSERT_TRUE(vws_is_flag(&c->flags, CNX_CLOSING));
+    ASSERT_EQUAL(1, (int)sc_queue_size(&c->queue));
+    ASSERT_FALSE(has_complete_message(c));
+    ASSERT_NULL(vws_msg_pop(c));
+    ASSERT_EQUAL(0, (int)c->msg_bytes);
+
+    vws_cnx_free(c);
+}
+
+CTEST(ws, frag_new_opener_fin0_while_open)
+{
+    vws_cnx* c = vws_cnx_new();
+
+    process_frame(c, frame_fin("aa", 2, TEXT_FRAME, 0));
+    process_frame(c, frame_fin("bb", 2, BINARY_FRAME, 0));
+
+    ASSERT_TRUE(vws_is_flag(&c->flags, CNX_CLOSING));
+    ASSERT_EQUAL(1, (int)sc_queue_size(&c->queue));
+
+    vws_cnx_free(c);
+}
+
+CTEST(ws, frag_bare_continuation)
+{
+    vws_cnx* c = vws_cnx_new();
+
+    process_frame(c, frame_fin("c", 1, CONTINUATION_FRAME, 1));
+
+    ASSERT_TRUE(vws_is_flag(&c->flags, CNX_CLOSING));
+    ASSERT_EQUAL(0, (int)sc_queue_size(&c->queue));
+
+    vws_cnx_free(c);
+}
+
+CTEST(ws, frag_bare_continuation_after_complete)
+{
+    vws_cnx* c = vws_cnx_new();
+
+    process_frame(c, frame_fin("a", 1, TEXT_FRAME, 1));
+    process_frame(c, frame_fin("b", 1, CONTINUATION_FRAME, 1));
+
+    ASSERT_TRUE(vws_is_flag(&c->flags, CNX_CLOSING));
+    ASSERT_EQUAL(1, (int)sc_queue_size(&c->queue));
+
+    vws_cnx_free(c);
+}
+
+CTEST(ws, frag_wire_merge)
+{
+    int fds[2];
+    vws_cnx* c = wire_cnx(fds);
+    ASSERT_NOT_NULL(c);
+    last_write_reset();
+
+    unsigned char bytes[] = { 0x02, 0x01, 0xAA, 0x81, 0x01, 0xBB };
+    ASSERT_EQUAL((int)sizeof(bytes), (int)write(fds[1], bytes, sizeof(bytes)));
+
+    vws_msg* m = vws_msg_recv(c);
+
+    if (m != NULL)
+    {
+        printf("frag_wire_merge: opcode=%d size=%d\n", (int)m->opcode,
+               (int)m->data->size);
+        vws_msg_free(m);
+    }
+
+    ASSERT_NULL(m);
+    ASSERT_TRUE(vws_is_flag(&c->flags, CNX_CLOSING));
+    ASSERT_EQUAL(WS_CLOSE_PROTOCOL_ERROR, last_write_close_code());
+
+    last_write_reset();
+    close(fds[1]);
+    vws_cnx_free(c);
+}
+
+CTEST(ws, frag_wire_bare_continuation)
+{
+    int fds[2];
+    vws_cnx* c = wire_cnx(fds);
+    ASSERT_NOT_NULL(c);
+    last_write_reset();
+
+    unsigned char bytes[] = { 0x80, 0x01, 0xBB };
+    ASSERT_EQUAL((int)sizeof(bytes), (int)write(fds[1], bytes, sizeof(bytes)));
+
+    vws_msg* m = vws_msg_recv(c);
+
+    if (m != NULL)
+    {
+        printf("frag_wire_bare_continuation: opcode=%d size=%d\n",
+               (int)m->opcode, (int)m->data->size);
+        vws_msg_free(m);
+    }
+
+    ASSERT_NULL(m);
+    ASSERT_TRUE(vws_is_flag(&c->flags, CNX_CLOSING));
+    ASSERT_EQUAL(WS_CLOSE_PROTOCOL_ERROR, last_write_close_code());
+
+    last_write_reset();
+    close(fds[1]);
+    vws_cnx_free(c);
+}
+
+CTEST(ws, frag_frame_api_split_reads)
+{
+    int fds[2];
+    vws_cnx* c = wire_cnx(fds);
+    ASSERT_NOT_NULL(c);
+
+    unsigned char b1[] = { 0x01, 0x01, 0xAA };
+    ASSERT_EQUAL((int)sizeof(b1), (int)write(fds[1], b1, sizeof(b1)));
+    vws_frame* f1 = vws_frame_recv(c);
+    ASSERT_NOT_NULL(f1);
+    ASSERT_EQUAL(TEXT_FRAME, (int)f1->opcode);
+    ASSERT_EQUAL(0, (int)f1->fin);
+    vws_frame_free(f1);
+
+    unsigned char b2[] = { 0x80, 0x01, 0xBB };
+    ASSERT_EQUAL((int)sizeof(b2), (int)write(fds[1], b2, sizeof(b2)));
+    vws_frame* f2 = vws_frame_recv(c);
+    printf("frag_frame_api_split_reads: f2=%p closing=%d\n", (void*)f2,
+           vws_is_flag(&c->flags, CNX_CLOSING) ? 1 : 0);
+    ASSERT_NOT_NULL(f2);
+    ASSERT_EQUAL(CONTINUATION_FRAME, (int)f2->opcode);
+    ASSERT_EQUAL(1, (int)f2->fin);
+    vws_frame_free(f2);
+
+    ASSERT_FALSE(vws_is_flag(&c->flags, CNX_CLOSING));
+
+    last_write_reset();
+    close(fds[1]);
+    vws_cnx_free(c);
+}
+
+CTEST(ws, frag_frame_api_bare_continuation)
+{
+    int fds[2];
+    vws_cnx* c = wire_cnx(fds);
+    ASSERT_NOT_NULL(c);
+    last_write_reset();
+
+    unsigned char bytes[] = { 0x80, 0x01, 0xBB };
+    ASSERT_EQUAL((int)sizeof(bytes), (int)write(fds[1], bytes, sizeof(bytes)));
+
+    vws_frame* f = vws_frame_recv(c);
+
+    if (f != NULL)
+    {
+        printf("frag_frame_api_bare_continuation: opcode=%d fin=%d\n",
+               (int)f->opcode, (int)f->fin);
+        vws_frame_free(f);
+    }
+
+    ASSERT_NULL(f);
+    ASSERT_TRUE(vws_is_flag(&c->flags, CNX_CLOSING));
+    ASSERT_EQUAL(WS_CLOSE_PROTOCOL_ERROR, last_write_close_code());
+
+    last_write_reset();
+    close(fds[1]);
+    vws_cnx_free(c);
+}
+
+CTEST(ws, frag_control_frame_inside)
+{
+    vws_cnx* c = vws_cnx_new();
+
+    process_frame(c, frame_fin("aa", 2, TEXT_FRAME, 0));
+    process_frame(c, frame_fin("p", 1, PING_FRAME, 1));
+    process_frame(c, frame_fin("bb", 2, CONTINUATION_FRAME, 1));
+
+    ASSERT_FALSE(vws_is_flag(&c->flags, CNX_CLOSING));
+    vws_msg* m = vws_msg_pop(c);
+    ASSERT_NOT_NULL(m);
+    ASSERT_EQUAL(TEXT_FRAME, m->opcode);
+    ASSERT_EQUAL(4, (int)m->data->size);
+    ASSERT_DATA((const unsigned char*)"aabb", 4, m->data->data, 4);
+    vws_msg_free(m);
+
+    vws_cnx_free(c);
+}
+
+CTEST(ws, frag_two_complete_messages)
+{
+    vws_cnx* c = vws_cnx_new();
+
+    process_frame(c, frame_fin("a", 1, TEXT_FRAME, 1));
+    process_frame(c, frame_fin("b", 1, BINARY_FRAME, 1));
+
+    ASSERT_FALSE(vws_is_flag(&c->flags, CNX_CLOSING));
+
+    vws_msg* m1 = vws_msg_pop(c);
+    ASSERT_NOT_NULL(m1);
+    ASSERT_EQUAL(TEXT_FRAME, m1->opcode);
+    ASSERT_DATA((const unsigned char*)"a", 1, m1->data->data, m1->data->size);
+    vws_msg_free(m1);
+
+    vws_msg* m2 = vws_msg_pop(c);
+    ASSERT_NOT_NULL(m2);
+    ASSERT_EQUAL(BINARY_FRAME, m2->opcode);
+    ASSERT_DATA((const unsigned char*)"b", 1, m2->data->data, m2->data->size);
+    vws_msg_free(m2);
+
+    vws_cnx_free(c);
+}
+
+CTEST(ws, frag_fragmented_then_new)
+{
+    vws_cnx* c = vws_cnx_new();
+
+    process_frame(c, frame_fin("aa", 2, TEXT_FRAME, 0));
+    process_frame(c, frame_fin("bb", 2, CONTINUATION_FRAME, 1));
+    process_frame(c, frame_fin("cc", 2, BINARY_FRAME, 1));
+
+    ASSERT_FALSE(vws_is_flag(&c->flags, CNX_CLOSING));
+
+    vws_msg* m1 = vws_msg_pop(c);
+    ASSERT_NOT_NULL(m1);
+    ASSERT_EQUAL(TEXT_FRAME, m1->opcode);
+    ASSERT_DATA((const unsigned char*)"aabb", 4, m1->data->data, m1->data->size);
+    vws_msg_free(m1);
+
+    vws_msg* m2 = vws_msg_pop(c);
+    ASSERT_NOT_NULL(m2);
+    ASSERT_EQUAL(BINARY_FRAME, m2->opcode);
+    ASSERT_DATA((const unsigned char*)"cc", 2, m2->data->data, m2->data->size);
+    vws_msg_free(m2);
+
     vws_cnx_free(c);
 }
 
@@ -523,5 +838,7 @@ int main(int argc, const char* argv[])
     pthread_create(&watch, NULL, watchdog_thread, NULL);
     pthread_detach(watch);
 
-    return ctest_main(argc, argv);
+    int rc = ctest_main(argc, argv);
+    last_write_reset();
+    return rc;
 }

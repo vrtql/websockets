@@ -1070,6 +1070,26 @@ void process_frame(vws_cnx* c, vws_frame* f)
         case BINARY_FRAME:
         case CONTINUATION_FRAME:
         {
+            // Fragment order (RFC 6455 5.4): a CONTINUATION needs an open
+            // message, and a TEXT/BINARY may not start while one is open.
+            // Otherwise frames of different messages would be assembled into
+            // one. Fail the connection with a 1002 (Protocol Error) close, flag
+            // it closing and drop the frame (same shape as the 1009 arm below).
+            if ((f->opcode == CONTINUATION_FRAME) != c->msg_open)
+            {
+                vws_set_flag(&c->flags, CNX_CLOSING);
+
+                int16_t code = htons(WS_CLOSE_PROTOCOL_ERROR);
+                vws_frame_send(c, vws_frame_new((ucstr)&code, sizeof(code),
+                                                CLOSE_FRAME));
+
+                vws_frame_free(f);
+                c->msg_bytes = 0;
+                c->msg_open  = false;
+
+                break;
+            }
+
             // Bound the in-progress reassembled message. Accumulate
             // the queued frame bytes; if this message's aggregate exceeds the
             // cap, send a 1009 (Message Too Big) close, flag the connection
@@ -1092,12 +1112,14 @@ void process_frame(vws_cnx* c, vws_frame* f)
                 // the partials are reclaimed when the connection is torn down.
                 vws_frame_free(f);
                 c->msg_bytes = 0;
+                c->msg_open  = false;
 
                 break;
             }
 
             // Add to queue
             sc_queue_add_first(&c->queue, f);
+            c->msg_open = (f->fin == 0);
 
             // Message complete: reset the aggregate for the next message.
             if (f->fin == 1)

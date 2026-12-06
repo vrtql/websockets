@@ -411,6 +411,10 @@ typedef struct vws_cnx
          gets a proactive PING. */
     uint64_t last_active;
 
+    /**< True while a fragmented message is open: a TEXT/BINARY frame
+         with FIN=0 was queued and its FIN=1 continuation has not come. */
+    bool msg_open;
+
 } vws_cnx;
 
 /**
