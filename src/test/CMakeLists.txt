@@ -631,6 +631,7 @@ if(BUILD_SERVER)
     ${CMAKE_CURRENT_SOURCE_DIR}/.. ${PREFIX}/include)
   target_link_libraries(test_svr_msgflood PRIVATE
     static_test_lib static_lib ${OS_LIBS} -lm)
+  target_link_options(test_svr_msgflood PRIVATE -Wl,--wrap=RAND_bytes)
   add_test(NAME test_svr_msgflood COMMAND test_svr_msgflood)
   add_dependencies(test_svr_msgflood static_test_lib static_lib)
 

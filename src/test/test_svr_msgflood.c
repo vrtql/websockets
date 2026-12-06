@@ -34,6 +34,22 @@
 
 #include "../server.c"
 
+// [2b7c] RAND_bytes injection (ld --wrap, see CMakeLists.txt). Stays armed while
+// g_rand_fail is set, so every RAND_bytes call in the window fails; g_rand_calls
+// counts the calls.
+extern int __real_RAND_bytes(unsigned char* b, int n);
+static int g_rand_fail = 0, g_rand_calls = 0;
+
+int __wrap_RAND_bytes(unsigned char* b, int n)
+{
+    g_rand_calls++;
+    if (g_rand_fail)
+    {
+        return 0;
+    }
+    return __real_RAND_bytes(b, n);
+}
+
 static const int WATCHDOG_SECONDS = 60;
 
 // Wire a vws_cnx to the server-side frame processor with a minimal server so the
@@ -714,6 +730,132 @@ CTEST(svr_msgflood, svr_ingress_ping_unmasked)
     ASSERT_TRUE((c->flags & CNX_CLOSING) == 0);
 
     drain_and_free(c, s);
+    alarm(0);
+}
+
+//------------------------------------------------------------------------------
+// [2b7c] Server replies need no RAND_bytes. The CLOSE echo, 1002, 1009 and PONG
+// replies are unmasked, so a RAND_bytes failure must not stop them being built
+// and sent.
+//------------------------------------------------------------------------------
+
+// Negative control: the wrap is live in this binary. A masked frame fails to
+// serialize while RAND_bytes is armed to fail.
+CTEST(svr_msgflood, rand_fail_injection_control)
+{
+    alarm(WATCHDOG_SECONDS);
+
+    g_rand_fail  = 1;
+    g_rand_calls = 0;
+    vws_buffer* b = vws_serialize(vws_frame_new((ucstr)"x", 1, TEXT_FRAME));
+    g_rand_fail  = 0;
+
+    ASSERT_NULL(b);
+    ASSERT_EQUAL(1, g_rand_calls);
+
+    alarm(0);
+}
+
+// With RAND_bytes failing, all four replies are still built and sent, byte
+// for byte, and RAND_bytes is never called.
+CTEST(svr_msgflood, svr_replies_rand_fail)
+{
+    alarm(WATCHDOG_SECONDS);
+
+    // CLOSE echo: 88 02 03 E8.
+    {
+        vws_tcp_svr* s = vws_tcp_svr_new(2, 0, 0);
+        ASSERT_TRUE(s != NULL);
+        vws_svr_cnx svr_cnx;
+        vws_cnx* c = make_server_cnx(s, &svr_cnx);
+        capture_reset();
+        s->on_data_out = capture_data_out;
+
+        const unsigned char code[] = { 0x03, 0xE8 };
+        g_rand_fail  = 1;
+        g_rand_calls = 0;
+        feed(c, code, sizeof(code), CLOSE_FRAME, 1);
+        g_rand_fail  = 0;
+
+        const unsigned char exp[] = { 0x88, 0x02, 0x03, 0xE8 };
+        ASSERT_CAPTURED_UNMASKED(exp);
+        ASSERT_EQUAL(0, g_rand_calls);
+
+        drain_and_free(c, s);
+    }
+
+    // 1002 (bare CONTINUATION): 88 02 03 EA.
+    {
+        vws_tcp_svr* s = vws_tcp_svr_new(2, 0, 0);
+        ASSERT_TRUE(s != NULL);
+        vws_svr_cnx svr_cnx;
+        vws_cnx* c = make_server_cnx(s, &svr_cnx);
+        capture_reset();
+        s->on_data_out = capture_data_out;
+
+        g_rand_fail  = 1;
+        g_rand_calls = 0;
+        feed(c, (const unsigned char*)"\xBB", 1, CONTINUATION_FRAME, 1);
+        g_rand_fail  = 0;
+
+        const unsigned char exp[] = { 0x88, 0x02, 0x03, 0xEA };
+        ASSERT_CAPTURED_UNMASKED(exp);
+        ASSERT_TRUE((c->flags & CNX_CLOSING) != 0);
+        ASSERT_TRUE((captured_flags & VWS_SVR_STATE_CLOSE_AFTER_WRITE) != 0);
+        ASSERT_EQUAL(0, g_rand_calls);
+
+        drain_and_free(c, s);
+    }
+
+    // 1009 (cap lowered to 16, 17-byte message): 88 02 03 F1.
+    {
+        vws_tcp_svr* s = vws_tcp_svr_new(2, 0, 0);
+        ASSERT_TRUE(s != NULL);
+        vws_svr_cnx svr_cnx;
+        vws_cnx* c = make_server_cnx(s, &svr_cnx);
+        capture_reset();
+        s->on_data_out = capture_data_out;
+
+        c->max_message_size = 16;
+
+        unsigned char buf[17];
+        memset(buf, 0xCD, sizeof(buf));
+        g_rand_fail  = 1;
+        g_rand_calls = 0;
+        feed(c, buf, sizeof(buf), BINARY_FRAME, 0);
+        g_rand_fail  = 0;
+
+        const unsigned char exp[] = { 0x88, 0x02, 0x03, 0xF1 };
+        ASSERT_CAPTURED_UNMASKED(exp);
+        ASSERT_TRUE((c->flags & CNX_CLOSING) != 0);
+        ASSERT_TRUE((captured_flags & VWS_SVR_STATE_CLOSE_AFTER_WRITE) != 0);
+        ASSERT_EQUAL(0, g_rand_calls);
+
+        drain_and_free(c, s);
+    }
+
+    // PONG to PING "hi": 8A 02 68 69.
+    {
+        vws_tcp_svr* s = vws_tcp_svr_new(2, 0, 0);
+        ASSERT_TRUE(s != NULL);
+        vws_svr_cnx svr_cnx;
+        vws_cnx* c = make_server_cnx(s, &svr_cnx);
+        capture_reset();
+        s->on_data_out = capture_data_out;
+
+        g_rand_fail  = 1;
+        g_rand_calls = 0;
+        feed(c, (const unsigned char*)"hi", 2, PING_FRAME, 1);
+        g_rand_fail  = 0;
+
+        const unsigned char exp[] = { 0x8A, 0x02, 0x68, 0x69 };
+        ASSERT_CAPTURED_UNMASKED(exp);
+        ASSERT_TRUE((c->flags & CNX_CLOSING) == 0);
+        ASSERT_EQUAL(0, g_rand_calls);
+
+        drain_and_free(c, s);
+    }
+
     alarm(0);
 }
 
