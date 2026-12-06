@@ -1565,6 +1565,941 @@ CTEST(stop, failed_start_stop_responses_room)
     stop_cell(false, false);
 }
 
+//------------------------------------------------------------------------------
+// 18b48fac91 PROBE.
+// Do the 1002 / 1009 close frames reach the client before the server tears the
+// connection down? Real read path: adopted loopback pair, client_upgrade, raw
+// client frames by write(2), client reads to the end and classifies how the
+// stream ended. Not pass/fail on the result: each cell asserts only that the
+// probe completed (done == n) with no setup failure. One PROBE18b4 line per
+// cell to stdout, one raw line per connection to $P18_RAW (if set).
+//------------------------------------------------------------------------------
+
+#ifndef LOOPNOWAIT_BASE_CONTROL
+
+#include <signal.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+#define P18_N           200
+#define P18_CONC        32
+#define P18_RCVTIMEO_MS 1000
+#define P18_DEADLINE_MS 90000
+#define P18_TRAIL       256     // trailing BINARY frames of 1 KiB
+#define P18_PINGS       2000    // backlog PINGs of 125 B
+#define P18_SMALLBUF    4096
+#define P18_LATE_US     (200 * 1000)
+#define P18_RDCAP       (2 * 1024 * 1024)
+
+typedef enum
+{
+    P18_ALONE, P18_TRAILING, P18_TRAILING_LATE, P18_BACKLOG, P18_CONCURRENT
+} p18_kind;
+
+typedef enum { P18_EOF, P18_RST, P18_TIMEOUT, P18_OTHER } p18_end;
+
+static const char* p18_end_name[] = { "EOF", "RST", "TIMEOUT", "OTHER" };
+
+static unsigned char p18_rd[P18_RDCAP];
+
+static long p18_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+// One listener per cell. Every return checked.
+typedef struct { int fd; struct sockaddr_in a; } p18_listener;
+
+static bool p18_listen(p18_listener* L)
+{
+    L->fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (L->fd < 0) { return false; }
+    memset(&L->a, 0, sizeof(L->a));
+    L->a.sin_family      = AF_INET;
+    L->a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    L->a.sin_port        = 0;
+    socklen_t l = sizeof(L->a);
+    if (bind(L->fd, (struct sockaddr*)&L->a, sizeof(L->a)) != 0 ||
+        listen(L->fd, 128) != 0 ||
+        getsockname(L->fd, (struct sockaddr*)&L->a, &l) != 0)
+    {
+        close(L->fd);
+        L->fd = -1;
+        return false;
+    }
+    return true;
+}
+
+typedef struct
+{
+    bool small_bufs;   // client SO_RCVBUF before connect, server SO_SNDBUF
+    bool linger_rst;   // SO_LINGER {1,0} on the server fd: close sends RST
+} p18_opts;
+
+// A connected, adopted, upgraded client fd, or -1 (a setup failure).
+static int p18_connect(vws_svr* s, p18_listener* L, const p18_opts* o)
+{
+    int cfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (cfd < 0) { return -1; }
+
+    if (o->small_bufs)
+    {
+        int v = P18_SMALLBUF;
+        if (setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &v, sizeof(v)) != 0)
+        {
+            close(cfd);
+            return -1;
+        }
+    }
+
+    if (connect(cfd, (struct sockaddr*)&L->a, sizeof(L->a)) != 0)
+    {
+        close(cfd);
+        return -1;
+    }
+
+    int afd = accept(L->fd, NULL, NULL);
+    if (afd < 0) { close(cfd); return -1; }
+
+    bool ok = true;
+    if (o->small_bufs)
+    {
+        int v = P18_SMALLBUF;
+        ok = ok && setsockopt(afd, SOL_SOCKET, SO_SNDBUF, &v, sizeof(v)) == 0;
+    }
+    if (o->linger_rst)
+    {
+        struct linger lg = { 1, 0 };
+        ok = ok && setsockopt(afd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg)) == 0;
+    }
+    struct timeval tv = { P18_RCVTIMEO_MS / 1000, (P18_RCVTIMEO_MS % 1000) * 1000 };
+    ok = ok && setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0;
+
+    if (!ok) { close(afd); close(cfd); return -1; }
+
+    if (vws_tcp_svr_adopt((vws_tcp_svr*)s, afd) == false)
+    {
+        close(afd);
+        close(cfd);
+        return -1;
+    }
+
+    if (client_upgrade(cfd) == false)
+    {
+        close(cfd);
+        return -1;
+    }
+
+    return cfd;
+}
+
+// Append one masked client frame with the given opcode and fin bit
+static void p18_frame(vws_buffer* out, const void* data, size_t len,
+                      unsigned char opcode, unsigned char fin)
+{
+    vws_frame* f  = vws_frame_new((ucstr)data, len, opcode);
+    f->fin        = fin;
+    vws_buffer* b = vws_serialize(f);
+    vws_buffer_append(out, b->data, b->size);
+    vws_buffer_free(b);
+}
+
+static void p18_trigger(vws_buffer* out, int code)
+{
+    unsigned char k[1024];
+    memset(k, 'k', sizeof(k));
+
+    if (code == 1002)
+    {
+        // Bare CONTINUATION, no message open -> 1002 arm (server.c:3619)
+        p18_frame(out, "\xBB", 1, CONTINUATION_FRAME, 1);
+    }
+    else if (code == 1009)
+    {
+        // 5 x 1 KiB fragments against max_message_size 4096 -> 1009 arm
+        p18_frame(out, k, sizeof(k), BINARY_FRAME, 0);
+        for (int i = 0; i < 4; i++)
+        {
+            p18_frame(out, k, sizeof(k), CONTINUATION_FRAME, 0);
+        }
+    }
+    else
+    {
+        // Masked CLOSE 1000 -> CLOSE echo arm (CLOSE_AFTER_WRITE, :3597)
+        unsigned char c[2] = { 0x03, 0xE8 };
+        p18_frame(out, c, 2, CLOSE_FRAME, 1);
+    }
+}
+
+static void p18_trailing(vws_buffer* out)
+{
+    unsigned char t[1024];
+    memset(t, 't', sizeof(t));
+    for (int i = 0; i < P18_TRAIL; i++)
+    {
+        p18_frame(out, t, sizeof(t), BINARY_FRAME, 1);
+    }
+}
+
+static void p18_pings(vws_buffer* out)
+{
+    unsigned char p[125];
+    memset(p, 'p', sizeof(p));
+    for (int i = 0; i < P18_PINGS; i++)
+    {
+        p18_frame(out, p, sizeof(p), PING_FRAME, 1);
+    }
+}
+
+// Send without SIGPIPE, without blocking for ever. Stops at the first error
+// (the server may close with RST while trailing bytes are still going out).
+// Returns bytes sent.
+static size_t p18_send(int fd, const unsigned char* d, size_t n)
+{
+    size_t sent = 0;
+    long   end  = p18_now_ms() + 5000;
+
+    while (sent < n && p18_now_ms() < end)
+    {
+        ssize_t r = send(fd, d + sent, n - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+
+        if (r > 0) { sent += (size_t)r; continue; }
+
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+        {
+            struct pollfd p = { fd, POLLOUT, 0 };
+            poll(&p, 1, 1000);
+            continue;
+        }
+
+        if (r < 0 && errno == EINTR) { continue; }
+
+        break;
+    }
+
+    return sent;
+}
+
+// Read until the stream ends; keep how it ended.
+static p18_end p18_read(int fd, size_t* got, int* err)
+{
+    *got = 0;
+    *err = 0;
+
+    while (*got < P18_RDCAP)
+    {
+        ssize_t r = read(fd, p18_rd + *got, P18_RDCAP - *got);
+
+        if (r > 0) { *got += (size_t)r; continue; }
+        if (r == 0) { return P18_EOF; }
+        if (errno == EINTR) { continue; }
+
+        *err = errno;
+        if (errno == ECONNRESET) { return P18_RST; }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) { return P18_TIMEOUT; }
+        return P18_OTHER;
+    }
+
+    return P18_OTHER;
+}
+
+// Walk the unmasked server frames from byte 0.
+typedef struct
+{
+    int    code;      // first close frame's code, -1 none, 1005 no payload
+    int    pongs;     // complete PONG frames
+    size_t partial;   // bytes after the last whole frame
+    bool   last;      // the close frame is the last whole frame read
+    size_t pong_bytes;
+} p18_scan;
+
+static void p18_find_close(const unsigned char* b, size_t n, p18_scan* sc)
+{
+    memset(sc, 0, sizeof(*sc));
+    sc->code = -1;
+    size_t i = 0;
+
+    while (i < n)
+    {
+        if (n - i < 2) { break; }
+        unsigned char op  = b[i] & 0x0F;
+        bool          msk = (b[i + 1] & 0x80) != 0;
+        uint64_t      len = b[i + 1] & 0x7F;
+        size_t        h   = 2;
+
+        if (len == 126)
+        {
+            if (n - i < 4) { break; }
+            len = ((uint64_t)b[i + 2] << 8) | b[i + 3];
+            h   = 4;
+        }
+        else if (len == 127)
+        {
+            if (n - i < 10) { break; }
+            len = 0;
+            for (int k = 0; k < 8; k++) { len = (len << 8) | b[i + 2 + k]; }
+            h = 10;
+        }
+        if (msk) { h += 4; }
+
+        if ((uint64_t)(n - i) < h + len) { break; }
+
+        const unsigned char* p = b + i + h;
+        if (op == CLOSE_FRAME && sc->code == -1)
+        {
+            sc->code = (len >= 2 && !msk) ? ((p[0] << 8) | p[1]) : 1005;
+            sc->last = (i + h + len == n);
+        }
+        else if (op == PONG_FRAME)
+        {
+            sc->pongs++;
+            sc->pong_bytes += h + len;
+        }
+
+        i += h + (size_t)len;
+    }
+
+    sc->partial = n - i;
+}
+
+typedef struct
+{
+    int  n, done, setup_fail, unsent;
+    int  seen, wrongcode, partial, close_last;
+    int  lost[4];     // by end class
+    int  seen_end[4]; // by end class
+    int  pongs_min, pongs_max;
+    long ms_max, ms_sum;
+} p18_stats;
+
+static FILE* p18_raw(void)
+{
+    static FILE* f    = NULL;
+    static bool  done = false;
+    if (!done)
+    {
+        done = true;
+        const char* p = getenv("P18_RAW");
+        if (p != NULL) { f = fopen(p, "a"); }
+    }
+    return f;
+}
+
+static const char* p18_build(void)
+{
+    const char* b = getenv("P18_BUILD");
+    return b != NULL ? b : "base";
+}
+
+// One connection's outcome
+static void p18_record(p18_stats* st, const char* cname, int iter, int code,
+                       bool trig_sent, p18_end end, int err, size_t got,
+                       long ms)
+{
+    st->done++;
+    FILE* raw = p18_raw();
+
+    if (!trig_sent)
+    {
+        st->unsent++;
+        st->setup_fail++;
+        if (raw) { fprintf(raw, "%s %s %d UNSENT\n", p18_build(), cname, iter); }
+        return;
+    }
+
+    p18_scan sc;
+    p18_find_close(p18_rd, got, &sc);
+
+    if (sc.partial > 0) { st->partial++; }
+    if (sc.pongs < st->pongs_min || st->pongs_min < 0) { st->pongs_min = sc.pongs; }
+    if (sc.pongs > st->pongs_max) { st->pongs_max = sc.pongs; }
+    if (ms > st->ms_max) { st->ms_max = ms; }
+    st->ms_sum += ms;
+
+    const char* cls;
+    if (sc.code == code)
+    {
+        st->seen++;
+        st->seen_end[end]++;
+        if (sc.last) { st->close_last++; }
+        cls = "SEEN";
+    }
+    else if (sc.code != -1)
+    {
+        st->wrongcode++;
+        cls = "WRONGCODE";
+    }
+    else
+    {
+        st->lost[end]++;
+        cls = "LOST";
+    }
+
+    if (raw)
+    {
+        fprintf(raw, "%s %s %d %s close=%d end=%s errno=%d bytes=%zu "
+                "partial=%zu pongs=%d last=%d ms=%ld\n",
+                p18_build(), cname, iter, cls, sc.code, p18_end_name[end],
+                err, got, sc.partial, sc.pongs, sc.last ? 1 : 0, ms);
+    }
+}
+
+static void p18_msg_in(vws_svr* s, vws_cid_t cid, vws_msg* m, void* x)
+{
+    (void)s; (void)cid; (void)x;
+    vws_msg_free(m);
+}
+
+// One cell: ONE server, a new adopted connection per iteration (or P18_CONC
+// per iteration for P18_CONCURRENT).
+__attribute__((unused))
+static void p18_cell(const char* cname, int code, p18_kind kind,
+                     const p18_opts* o, p18_stats* st)
+{
+    watchdog_arm();
+    signal(SIGPIPE, SIG_IGN);
+
+    memset(st, 0, sizeof(*st));
+    st->pongs_min = -1;
+    int conns     = (kind == P18_CONCURRENT) ? P18_CONC : 1;
+    st->n         = P18_N * conns;
+
+    // Input bytes: [pings] trigger [trailing]
+    vws_buffer* in = vws_buffer_new();
+    if (kind == P18_BACKLOG) { p18_pings(in); }
+    p18_trigger(in, code);
+    size_t trig_end = in->size;
+    if (kind == P18_TRAILING || kind == P18_TRAILING_LATE ||
+        kind == P18_CONCURRENT)
+    {
+        p18_trailing(in);
+    }
+
+    uv_thread_t tid;
+    vws_svr* s   = server_start(&tid);
+    s->on_msg_in = p18_msg_in;
+    if (code == 1009) { ((vws_tcp_svr*)s)->max_message_size = 4096; }
+
+    p18_listener L;
+    bool up = p18_listen(&L) && server_run(s, &tid);
+
+    long start = p18_now_ms();
+    int  fds[P18_CONC];
+    bool trig[P18_CONC];
+    long t0[P18_CONC];
+
+    for (int it = 0; up && it < P18_N; it++)
+    {
+        if (p18_now_ms() - start > P18_DEADLINE_MS) { break; }
+
+        for (int c = 0; c < conns; c++)
+        {
+            fds[c] = p18_connect(s, &L, o);
+            if (fds[c] < 0) { st->setup_fail++; st->done++; }
+        }
+
+        for (int c = 0; c < conns; c++)
+        {
+            if (fds[c] < 0) { continue; }
+            size_t sent = p18_send(fds[c], in->data, in->size);
+            trig[c]     = sent >= trig_end;
+            t0[c]       = p18_now_ms();
+        }
+
+        if (kind == P18_TRAILING_LATE) { usleep(P18_LATE_US); }
+
+        for (int c = 0; c < conns; c++)
+        {
+            if (fds[c] < 0) { continue; }
+            size_t got;
+            int    err;
+            p18_end end = trig[c] ? p18_read(fds[c], &got, &err) : P18_OTHER;
+            if (!trig[c]) { got = 0; err = 0; }
+            p18_record(st, cname, it * conns + c, code, trig[c], end, err, got,
+                       p18_now_ms() - t0[c]);
+            close(fds[c]);
+        }
+    }
+
+    long elapsed = p18_now_ms() - start;
+
+    if (L.fd >= 0) { close(L.fd); }
+    server_stop(s, &tid);
+    vws_buffer_free(in);
+    alarm(0);
+
+    printf("PROBE18b4 build=%s case=%s n=%d done=%d setup_fail=%d unsent=%d "
+           "seen=%d wrongcode=%d lost_eof=%d lost_rst=%d lost_timeout=%d "
+           "lost_other=%d partial=%d seen_eof=%d seen_rst=%d seen_timeout=%d "
+           "seen_other=%d close_last=%d pongs_min=%d pongs_max=%d "
+           "ms_max=%ld ms_avg=%ld ms=%ld\n",
+           p18_build(), cname, st->n, st->done, st->setup_fail, st->unsent,
+           st->seen, st->wrongcode, st->lost[P18_EOF], st->lost[P18_RST],
+           st->lost[P18_TIMEOUT], st->lost[P18_OTHER], st->partial,
+           st->seen_end[P18_EOF], st->seen_end[P18_RST],
+           st->seen_end[P18_TIMEOUT], st->seen_end[P18_OTHER], st->close_last,
+           st->pongs_min, st->pongs_max, st->ms_max,
+           st->done ? st->ms_sum / st->done : 0, elapsed);
+    fflush(stdout);
+    if (p18_raw()) { fflush(p18_raw()); }
+}
+
+// The probe cells are evidence, not suite gates (runtime ~7 s): built only
+// with -DVWS_PROBE18B4. Their helpers serve the 18b4 cells below.
+#ifdef VWS_PROBE18B4
+#define P18_CELL(suite, name, code, kind, small, linger)                   \
+    CTEST(suite, name)                                                     \
+    {                                                                      \
+        p18_opts  o = { small, linger };                                   \
+        p18_stats st;                                                      \
+        p18_cell(#name, code, kind, &o, &st);                              \
+        ASSERT_TRUE(st.setup_fail == 0);                                   \
+        ASSERT_TRUE(st.done == st.n);                                      \
+    }
+
+// Alone, trailing, trailing_late, concurrent; backlog in its own suite so the
+// NC3 build can run it alone.
+P18_CELL(p18main, c1002_alone,         1002, P18_ALONE,         false, false)
+P18_CELL(p18main, c1009_alone,         1009, P18_ALONE,         false, false)
+P18_CELL(p18main, c1002_trailing,      1002, P18_TRAILING,      false, false)
+P18_CELL(p18main, c1009_trailing,      1009, P18_TRAILING,      false, false)
+P18_CELL(p18main, c1002_trailing_late, 1002, P18_TRAILING_LATE, false, false)
+P18_CELL(p18main, c1009_trailing_late, 1009, P18_TRAILING_LATE, false, false)
+P18_CELL(p18main, c1002_concurrent,    1002, P18_CONCURRENT,    false, false)
+P18_CELL(p18main, c1009_concurrent,    1009, P18_CONCURRENT,    false, false)
+P18_CELL(p18back, c1002_backlog,       1002, P18_BACKLOG,       true,  false)
+P18_CELL(p18back, c1009_backlog,       1009, P18_BACKLOG,       true,  false)
+
+// Controls: (+) RST classifier, (-) CLOSE echo alone / trailing
+P18_CELL(p18ctl, ctl_1002_alone_linger_rst, 1002, P18_ALONE,    false, true)
+P18_CELL(p18ctl, ctl_close1000_alone,       1000, P18_ALONE,    false, false)
+P18_CELL(p18ctl, ctl_close1000_trailing,    1000, P18_TRAILING, false, false)
+#endif // VWS_PROBE18B4
+
+//------------------------------------------------------------------------------
+// 18b48fac91: a 1002 / 1009 close frame reaches the peer, after the replies
+// queued ahead of it, and the connection then closes.
+//
+// B1/B2 backlog_det: small buffers, 2000 PINGs + the trigger in one write; the
+//   client reads NOTHING until a loop job sees the trigger handled (cnx
+//   CNX_CLOSING, or gone). The PONG backlog is then still queued in libuv.
+//   Unfixed: the arm's uv_close cancels the queue, the close frame is lost.
+// E1: after the close frame the stream ends (EOF within 1 s, not a timeout)
+//   and the connection leaves the pool.
+// G1: frames after the trigger in the same read are not processed (no PONG
+//   after the close frame, no message delivered).
+// G2: reading has stopped: bytes sent after the trigger are not buffered.
+// G3: a FRAME_ERROR (declared length over the frame cap) still closes at once.
+//------------------------------------------------------------------------------
+
+#define C18_N 20
+
+// The connection under test, by cid (pool slots of earlier iterations may
+// still be closing). Loop-thread jobs read and write these.
+static vws_cid_t   c18_cid;
+static int         c18_live;        // live pool slots (job_c18_count)
+static bool        c18_present;     // cid found in the pool
+static bool        c18_closing;     // CNX_CLOSING on its ws cnx
+static bool        c18_uv_closing;  // uv_is_closing(handle)
+static size_t      c18_bufsize;     // c->base.buffer->size
+static atomic_int  c18_msgs;        // messages delivered to on_msg_in
+
+static void c18_msg_in(vws_svr* s, vws_cid_t cid, vws_msg* m, void* x)
+{
+    (void)s; (void)cid; (void)x;
+    atomic_fetch_add(&c18_msgs, 1);
+    vws_msg_free(m);
+}
+
+// Count live slots; remember the cid of the (last) live one.
+static void job_c18_count(vws_tcp_svr* tcp)
+{
+    address_pool* pool = tcp->cpool;
+    c18_live           = 0;
+
+    for (uint32_t i = 0; i < pool->capacity; i++)
+    {
+        if (pool->slots[i] != 0)
+        {
+            c18_live++;
+            c18_cid = ((vws_svr_cnx*)pool->slots[i])->cid;
+        }
+    }
+}
+
+// State of the connection c18_cid
+static void job_c18_state(vws_tcp_svr* tcp)
+{
+    uintptr_t ptr  = address_pool_get(tcp->cpool, c18_cid.key);
+    c18_present    = (ptr != 0);
+    c18_closing    = false;
+    c18_uv_closing = false;
+    c18_bufsize    = 0;
+
+    if (ptr != 0)
+    {
+        vws_svr_cnx* cnx = (vws_svr_cnx*)ptr;
+        vws_cnx*     c   = (vws_cnx*)cnx->data;
+        c18_uv_closing   = uv_is_closing((uv_handle_t*)cnx->handle) != 0;
+
+        if (c != NULL)
+        {
+            c18_closing = vws_is_flag(&c->flags, CNX_CLOSING);
+            c18_bufsize = c->base.buffer->size;
+        }
+    }
+}
+
+// Wait until the pool is empty (earlier connections fully closed)
+static bool c18_pool_empty(vws_tcp_svr* tcp)
+{
+    for (int t = 0; t < BOUND_MS / 10; t++)
+    {
+        if (on_loop(tcp, job_c18_count, BOUND_MS) == false) { return false; }
+        if (c18_live == 0) { return true; }
+        vws_msleep(10);
+    }
+    return false;
+}
+
+// A new connection on an empty pool; c18_cid set. -1 on a setup failure.
+static int c18_connect(vws_svr* s, p18_listener* L, bool small)
+{
+    vws_tcp_svr* tcp = (vws_tcp_svr*)s;
+    p18_opts     o   = { small, false };
+
+    if (c18_pool_empty(tcp) == false) { return -1; }
+
+    int fd = p18_connect(s, L, &o);
+    if (fd < 0) { return -1; }
+
+    if (on_loop(tcp, job_c18_count, BOUND_MS) == false || c18_live != 1)
+    {
+        close(fd);
+        return -1;
+    }
+
+    return fd;
+}
+
+// Wait until the loop has handled the trigger: CNX_CLOSING set, or gone
+static bool c18_handled(vws_tcp_svr* tcp)
+{
+    for (int t = 0; t < BOUND_MS / 5; t++)
+    {
+        if (on_loop(tcp, job_c18_state, BOUND_MS) == false) { return false; }
+        if (c18_present == false || c18_closing == true) { return true; }
+        vws_msleep(5);
+    }
+    return false;
+}
+
+// Wait until c18_cid has left the pool
+static bool c18_gone(vws_tcp_svr* tcp)
+{
+    for (int t = 0; t < BOUND_MS / 5; t++)
+    {
+        if (on_loop(tcp, job_c18_state, BOUND_MS) == false) { return false; }
+        if (c18_present == false) { return true; }
+        vws_msleep(5);
+    }
+    return false;
+}
+
+static vws_svr* c18_server(uv_thread_t* tid, int code, p18_listener* L)
+{
+    vws_svr* s   = server_start(tid);
+    s->on_msg_in = c18_msg_in;
+    if (code == 1009) { ((vws_tcp_svr*)s)->max_message_size = 4096; }
+    atomic_store(&c18_msgs, 0);
+
+    if (p18_listen(L) == false || server_run(s, tid) == false)
+    {
+        return NULL;
+    }
+    return s;
+}
+
+static void c18_server_end(vws_svr* s, uv_thread_t* tid, p18_listener* L)
+{
+    if (L->fd >= 0) { close(L->fd); }
+    if (s != NULL) { server_stop(s, tid); }
+}
+
+// Per-iteration outcome
+typedef struct
+{
+    bool     ok_setup;   // connect + whole input sent
+    bool     handled;    // loop saw the trigger handled before any read
+    p18_end  end;
+    size_t   got;
+    p18_scan sc;
+    bool     gone;       // cid left the pool after the stream ended
+} c18_out;
+
+// One connection: [pings] trigger [extra], wait handled (if wait), read to
+// end, wait gone.
+static void c18_run(vws_svr* s, p18_listener* L, int code, bool backlog,
+                    const unsigned char* extra, size_t extra_n, bool wait,
+                    c18_out* o)
+{
+    vws_tcp_svr* tcp = (vws_tcp_svr*)s;
+    memset(o, 0, sizeof(*o));
+    o->sc.code = -1;
+
+    vws_buffer* in = vws_buffer_new();
+    if (backlog) { p18_pings(in); }
+    p18_trigger(in, code);
+    if (extra != NULL) { vws_buffer_append(in, (ucstr)extra, extra_n); }
+
+    int fd = c18_connect(s, L, backlog);
+
+    if (fd >= 0 && p18_send(fd, in->data, in->size) == in->size)
+    {
+        o->ok_setup = true;
+        o->handled  = wait ? c18_handled(tcp) : true;
+        int err;
+        o->end = p18_read(fd, &o->got, &err);
+        p18_find_close(p18_rd, o->got, &o->sc);
+        o->gone = c18_gone(tcp);
+    }
+
+    if (fd >= 0) { close(fd); }
+    vws_buffer_free(in);
+}
+
+static void c18_print(const char* cell, int iter, const c18_out* o)
+{
+    printf("C18 %s it=%d setup=%d handled=%d end=%s bytes=%zu close=%d "
+           "last=%d pongs=%d partial=%zu gone=%d\n",
+           cell, iter, o->ok_setup, o->handled, p18_end_name[o->end], o->got,
+           o->sc.code, o->sc.last, o->sc.pongs, o->sc.partial, o->gone);
+}
+
+// B1 / B2: backlog_det
+static void c18_backlog_det(int code)
+{
+    watchdog_arm();
+    signal(SIGPIPE, SIG_IGN);
+
+    uv_thread_t  tid;
+    p18_listener L;
+    memset(&L, 0, sizeof(L));
+    L.fd = -1;
+    vws_svr*     s = c18_server(&tid, code, &L);
+    int fails      = (s == NULL) ? C18_N : 0;
+
+    for (int i = 0; s != NULL && i < C18_N; i++)
+    {
+        c18_out o;
+        c18_run(s, &L, code, true, NULL, 0, true, &o);
+        bool good = o.ok_setup && o.handled && o.sc.code == code &&
+                    o.sc.last && o.sc.pongs == P18_PINGS && o.sc.partial == 0;
+        if (!good) { fails++; c18_print(code == 1002 ? "B1" : "B2", i, &o); }
+    }
+
+    c18_server_end(s, &tid, &L);
+    alarm(0);
+    printf("C18 backlog_det code=%d n=%d fails=%d\n", code, C18_N, fails);
+    ASSERT_EQUAL(0, fails);
+}
+
+CTEST(c18b, b1_1002_backlog_det) { c18_backlog_det(1002); }
+CTEST(c18b, b2_1009_backlog_det) { c18_backlog_det(1009); }
+
+// E1: EOF follows the close frame within 1 s; the cid leaves the pool
+static void c18_eof_follows(int code, bool backlog)
+{
+    watchdog_arm();
+    signal(SIGPIPE, SIG_IGN);
+
+    uv_thread_t  tid;
+    p18_listener L;
+    memset(&L, 0, sizeof(L));
+    L.fd = -1;
+    vws_svr*     s = c18_server(&tid, code, &L);
+    int fails      = (s == NULL) ? C18_N : 0;
+
+    for (int i = 0; s != NULL && i < C18_N; i++)
+    {
+        c18_out o;
+        c18_run(s, &L, code, backlog, NULL, 0, backlog, &o);
+        bool good = o.ok_setup && o.handled && o.sc.code == code &&
+                    o.sc.last && o.end == P18_EOF && o.gone;
+        if (!good) { fails++; c18_print("E1", i, &o); }
+    }
+
+    c18_server_end(s, &tid, &L);
+    alarm(0);
+    printf("C18 eof_follows code=%d backlog=%d n=%d fails=%d\n", code,
+           backlog, C18_N, fails);
+    ASSERT_EQUAL(0, fails);
+}
+
+CTEST(c18e, e1_1002_alone)   { c18_eof_follows(1002, false); }
+CTEST(c18e, e1_1009_alone)   { c18_eof_follows(1009, false); }
+CTEST(c18e, e1_1002_backlog) { c18_eof_follows(1002, true); }
+CTEST(c18e, e1_1009_backlog) { c18_eof_follows(1009, true); }
+
+// G1: trigger + PING "zz" + BINARY "data" in one write: the close frame is
+// the last frame, no PONG, no message delivered.
+static void c18_after_trigger(int code)
+{
+    watchdog_arm();
+    signal(SIGPIPE, SIG_IGN);
+
+    vws_buffer* extra = vws_buffer_new();
+    p18_frame(extra, "zz", 2, PING_FRAME, 1);
+    p18_frame(extra, "data", 4, BINARY_FRAME, 1);
+
+    uv_thread_t  tid;
+    p18_listener L;
+    memset(&L, 0, sizeof(L));
+    L.fd = -1;
+    vws_svr*     s = c18_server(&tid, code, &L);
+    int fails      = (s == NULL) ? C18_N : 0;
+
+    for (int i = 0; s != NULL && i < C18_N; i++)
+    {
+        c18_out o;
+        c18_run(s, &L, code, false, extra->data, extra->size, false, &o);
+        bool good = o.ok_setup && o.sc.code == code && o.sc.last &&
+                    o.sc.pongs == 0;
+        if (!good) { fails++; c18_print("G1", i, &o); }
+    }
+
+    // A message, if one had been queued, is with the worker by now
+    vws_msleep(100);
+    int msgs = atomic_load(&c18_msgs);
+
+    c18_server_end(s, &tid, &L);
+    vws_buffer_free(extra);
+    alarm(0);
+    printf("C18 after_trigger code=%d n=%d fails=%d msgs=%d\n", code, C18_N,
+           fails, msgs);
+    ASSERT_EQUAL(0, fails);
+    ASSERT_EQUAL(0, msgs);
+}
+
+CTEST(c18g, g1_1002_after_trigger) { c18_after_trigger(1002); }
+CTEST(c18g, g1_1009_after_trigger) { c18_after_trigger(1009); }
+
+// G2: with the close frame still queued behind the backlog, 4 KB more from
+// the client are not read into the connection's buffer.
+static void c18_reads_stopped(int code)
+{
+    watchdog_arm();
+    signal(SIGPIPE, SIG_IGN);
+
+    unsigned char more[4096];
+    memset(more, 'm', sizeof(more));
+
+    uv_thread_t  tid;
+    p18_listener L;
+    memset(&L, 0, sizeof(L));
+    L.fd = -1;
+    vws_svr*     s  = c18_server(&tid, code, &L);
+    vws_tcp_svr* tcp = (vws_tcp_svr*)s;
+    int fails       = (s == NULL) ? C18_N : 0;
+    int skipped     = 0;
+
+    vws_buffer* in = vws_buffer_new();
+    p18_pings(in);
+    p18_trigger(in, code);
+
+    for (int i = 0; s != NULL && i < C18_N; i++)
+    {
+        int fd = c18_connect(s, &L, true);
+        if (fd < 0 || p18_send(fd, in->data, in->size) != in->size ||
+            c18_handled(tcp) == false)
+        {
+            fails++;
+            printf("C18 G2 it=%d setup failed\n", i);
+            if (fd >= 0) { close(fd); }
+            continue;
+        }
+
+        if (c18_present == false || c18_uv_closing == true)
+        {
+            // Unfixed: the connection is already closing; nothing to test
+            skipped++;
+        }
+        else
+        {
+            size_t before = c18_bufsize;
+            p18_send(fd, more, sizeof(more));
+            vws_msleep(100);
+            bool ran = on_loop(tcp, job_c18_state, BOUND_MS);
+            if (!ran || !c18_present || c18_bufsize != before)
+            {
+                fails++;
+                printf("C18 G2 it=%d present=%d before=%zu after=%zu\n", i,
+                       c18_present, before, c18_bufsize);
+            }
+        }
+
+        size_t got;
+        int    err;
+        p18_read(fd, &got, &err);
+        close(fd);
+        c18_gone(tcp);
+    }
+
+    vws_buffer_free(in);
+    c18_server_end(s, &tid, &L);
+    alarm(0);
+    printf("C18 reads_stopped code=%d n=%d fails=%d skipped=%d\n", code,
+           C18_N, fails, skipped);
+    ASSERT_EQUAL(0, fails);
+}
+
+CTEST(c18g, g2_1002_reads_stopped) { c18_reads_stopped(1002); }
+CTEST(c18g, g2_1009_reads_stopped) { c18_reads_stopped(1009); }
+
+// G3: a frame header declaring more than the frame cap is a FRAME_ERROR
+// (websocket.c:1006): EOF within 1 s, no close frame.
+CTEST(c18g, g3_frame_error_closes_at_once)
+{
+    watchdog_arm();
+    signal(SIGPIPE, SIG_IGN);
+
+    // BINARY, masked, 64-bit length 2^40, mask key
+    const unsigned char hdr[] = { 0x82, 0xFF, 0x00, 0x00, 0x01, 0x00, 0x00,
+                                  0x00, 0x00, 0x00, 0x11, 0x22, 0x33, 0x44 };
+
+    uv_thread_t  tid;
+    p18_listener L;
+    memset(&L, 0, sizeof(L));
+    L.fd = -1;
+    vws_svr*     s = c18_server(&tid, 1002, &L);
+    int fails      = (s == NULL) ? C18_N : 0;
+
+    for (int i = 0; s != NULL && i < C18_N; i++)
+    {
+        int fd = c18_connect(s, &L, false);
+        bool sent = fd >= 0 && p18_send(fd, hdr, sizeof(hdr)) == sizeof(hdr);
+        size_t got = 0;
+        int    err = 0;
+        p18_end end = sent ? p18_read(fd, &got, &err) : P18_OTHER;
+        if (!sent || end != P18_EOF || got != 0)
+        {
+            fails++;
+            printf("C18 G3 it=%d sent=%d end=%s bytes=%zu\n", i, sent,
+                   p18_end_name[end], got);
+        }
+        if (fd >= 0) { close(fd); }
+    }
+
+    c18_server_end(s, &tid, &L);
+    alarm(0);
+    printf("C18 frame_error n=%d fails=%d\n", C18_N, fails);
+    ASSERT_EQUAL(0, fails);
+}
+
+#endif // LOOPNOWAIT_BASE_CONTROL
+
 int main(int argc, const char* argv[])
 {
     return ctest_main(argc, argv);

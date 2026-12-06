@@ -3590,9 +3590,7 @@ void ws_svr_process_frame(vws_cnx* c, vws_frame* f)
             // close the connection -- rather than the old behavior of echoing and
             // leaving the link up until the peer's TCP EOF. Flag the reply so
             // svr_on_write_complete tears the handle down once this echo flushes
-            // (close-after-flush). We deliberately do NOT set CNX_CLOSING here:
-            // that would make ws_svr_client_read's FV1 arm uv_close immediately on
-            // return from ingress and cancel the not-yet-flushed echo write.
+            // (close-after-flush).
             // Mike-approved 2026-07-16.
             vws_set_flag(&response->flags, VWS_SVR_STATE_CLOSE_AFTER_WRITE);
             cnx->server->on_data_out(response, NULL);
@@ -3621,11 +3619,15 @@ void ws_svr_process_frame(vws_cnx* c, vws_frame* f)
                 vws_buffer* buffer = svr_reply_close(WS_CLOSE_PROTOCOL_ERROR);
                 vws_svr_data* response =
                     vws_svr_data_new(cnx->server, cnx->cid, &buffer);
-                // [vws SV2] Loop-thread direct write -- see the CLOSE_FRAME arm.
-                cnx->server->on_data_out(response, NULL);
                 vws_buffer_free(buffer);
 
+                // Last reply: the connection closes once the close frame is
+                // written (CLOSE_AFTER_WRITE), not at once, so replies queued
+                // ahead of it and the close frame itself reach the peer.
+                // CNX_CLOSING stops ingress and keeps a resume from restarting
+                // reads; ws_svr_process_input leaves the close to the write.
                 vws_set_flag(&c->flags, CNX_CLOSING);
+                svr_cnx_reply_and_close(cnx, response);
                 vws_frame_free(f);
                 c->msg_bytes = 0;
                 c->msg_open  = false;
@@ -3655,11 +3657,11 @@ void ws_svr_process_frame(vws_cnx* c, vws_frame* f)
                 vws_buffer* buffer = svr_reply_close(WS_CLOSE_TOO_BIG);
                 vws_svr_data* response =
                     vws_svr_data_new(cnx->server, cnx->cid, &buffer);
-                // [vws SV2] Loop-thread direct write -- see the CLOSE_FRAME arm.
-                cnx->server->on_data_out(response, NULL);
                 vws_buffer_free(buffer);
 
+                // Last reply, closed after it is written: see the 1002 arm.
                 vws_set_flag(&c->flags, CNX_CLOSING);
+                svr_cnx_reply_and_close(cnx, response);
                 vws_frame_free(f);
                 c->msg_bytes = 0;
                 c->msg_open  = false;
@@ -4084,11 +4086,20 @@ static void ws_svr_process_input(vws_svr_cnx* cnx)
     // responses queue with a BLOCKING queue_push, and the loop thread is itself
     // the sole drainer of responses -- a full responses queue would then wedge
     // the whole server (the reason the sweep and the force-close path close
-    // directly). The funnel is idempotent (uv_is_closing guard), so a re-entrant
-    // read after CNX_CLOSING is a harmless no-op.
-    if (rc < 0 || vws_is_flag(&c->flags, CNX_CLOSING))
+    // directly). The funnel is idempotent (uv_is_closing guard), so a second
+    // close of the same handle is a harmless no-op.
+    if (rc < 0)
     {
         vws_tcp_svr_uv_close(cnx->server, (uv_handle_t*)cnx->handle);
+        return;
+    }
+
+    // CNX_CLOSING without an ingress error: a frame arm (1002 / 1009) sent its
+    // close frame through svr_cnx_reply_and_close, which stopped reading and
+    // closes the connection once that frame is written. Closing here would
+    // cancel the write still queued in libuv. Deliver nothing more.
+    if (vws_is_flag(&c->flags, CNX_CLOSING))
+    {
         return;
     }
 

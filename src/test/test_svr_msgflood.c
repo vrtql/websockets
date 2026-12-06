@@ -39,10 +39,18 @@ static const int WATCHDOG_SECONDS = 60;
 // Wire a vws_cnx to the server-side frame processor with a minimal server so the
 // breach path's close-send (vws_svr_data_new + vws_tcp_svr_send) has a real
 // responses queue to land in.
+// [18b4] A zeroed handle for the synthetic cnx: the 1002/1009 arms call
+// svr_cnx_reply_and_close, whose uv_read_stop(cnx->handle) crashes on NULL.
+// libuv 1.40 uv_read_stop returns 0 untouched on a handle that is not reading
+// (flags 0, unix/stream.c:1590-1592).
+static uv_tcp_t fake_handle;
+
 static vws_cnx* make_server_cnx(vws_tcp_svr* s, vws_svr_cnx* svr_cnx)
 {
     memset(svr_cnx, 0, sizeof(*svr_cnx));
+    memset(&fake_handle, 0, sizeof(fake_handle));
     svr_cnx->server = s;
+    svr_cnx->handle = (uv_stream_t*)&fake_handle;
     vws_cid_clear(&svr_cnx->cid);
 
     vws_cnx* c   = vws_cnx_new();
@@ -70,6 +78,7 @@ static void feed(vws_cnx* c, const unsigned char* payload, size_t size,
 static ucstr  captured_data  = NULL;
 static size_t captured_size  = 0;
 static int    captured_count = 0;
+static uint64_t captured_flags = 0;  // [18b4] flags of the first captured reply
 
 static void capture_data_out(vws_svr_data* data, void* x)
 {
@@ -80,6 +89,7 @@ static void capture_data_out(vws_svr_data* data, void* x)
         captured_data = (ucstr)vws.malloc(data->size);
         memcpy(captured_data, data->data, data->size);
         captured_size = data->size;
+        captured_flags = (uint64_t)data->flags;
     }
     vws_svr_data_free(data);
 }
@@ -100,6 +110,7 @@ CTEST(svr_msgflood, cap_enforced)
     captured_data  = NULL;
     captured_size  = 0;
     captured_count = 0;
+    captured_flags = 0;
     s->on_data_out = capture_data_out;
 
     // Flood: 65 x 1 MiB continuation frames (fin=0) -> aggregate 65 MiB > 64 MiB.
@@ -122,6 +133,7 @@ CTEST(svr_msgflood, cap_enforced)
     // not the responses queue). The capture hook holds its serialized bytes.
     ASSERT_TRUE(captured_count >= 1);
     ASSERT_TRUE(captured_data != NULL);
+    ASSERT_TRUE((captured_flags & VWS_SVR_STATE_CLOSE_AFTER_WRITE) != 0); // [18b4]
     vws_frame close_f;
     size_t consumed = 0;
     fs_t st = vws_deserialize(captured_data, captured_size, &close_f, &consumed);
@@ -190,6 +202,7 @@ static void capture_reset(void)
     captured_data  = NULL;
     captured_size  = 0;
     captured_count = 0;
+    captured_flags = 0;
 }
 
 // Opcode of the first captured frame, or -1 if nothing was captured, -2 if it
@@ -256,6 +269,7 @@ CTEST(svr_msgflood, frag_new_data_while_open)
     ASSERT_EQUAL(CLOSE_FRAME, captured_opcode(&code));
     ASSERT_EQUAL(WS_CLOSE_PROTOCOL_ERROR, code);
     ASSERT_TRUE((c->flags & CNX_CLOSING) != 0);
+    ASSERT_TRUE((captured_flags & VWS_SVR_STATE_CLOSE_AFTER_WRITE) != 0); // [18b4]
     ASSERT_EQUAL(1, (int)sc_queue_size(&c->queue));
     vws_msg* m = vws_msg_pop(c);
     if (m != NULL)
@@ -288,6 +302,7 @@ CTEST(svr_msgflood, frag_bare_continuation)
     ASSERT_EQUAL(CLOSE_FRAME, captured_opcode(&code));
     ASSERT_EQUAL(WS_CLOSE_PROTOCOL_ERROR, code);
     ASSERT_TRUE((c->flags & CNX_CLOSING) != 0);
+    ASSERT_TRUE((captured_flags & VWS_SVR_STATE_CLOSE_AFTER_WRITE) != 0); // [18b4]
     ASSERT_EQUAL(0, (int)sc_queue_size(&c->queue));
 
     drain_and_free(c, s);
@@ -600,6 +615,7 @@ CTEST(svr_msgflood, svr_close_1002_unmasked)
     const unsigned char exp[] = { 0x88, 0x02, 0x03, 0xEA };
     ASSERT_CAPTURED_UNMASKED(exp);
     ASSERT_TRUE((c->flags & CNX_CLOSING) != 0);
+    ASSERT_TRUE((captured_flags & VWS_SVR_STATE_CLOSE_AFTER_WRITE) != 0); // [18b4]
 
     drain_and_free(c, s);
     alarm(0);
@@ -627,6 +643,7 @@ CTEST(svr_msgflood, svr_close_1009_unmasked)
     const unsigned char exp[] = { 0x88, 0x02, 0x03, 0xF1 };
     ASSERT_CAPTURED_UNMASKED(exp);
     ASSERT_TRUE((c->flags & CNX_CLOSING) != 0);
+    ASSERT_TRUE((captured_flags & VWS_SVR_STATE_CLOSE_AFTER_WRITE) != 0); // [18b4]
 
     drain_and_free(c, s);
     alarm(0);
