@@ -642,7 +642,10 @@ void vws_buffer_printf(vws_buffer* buffer, cstr format, ...)
 
 void vws_buffer_append(vws_buffer* buffer, ucstr data, size_t size)
 {
-    if (buffer == NULL || data == NULL)
+    // Appending nothing changes nothing. Return before the copy: an empty
+    // buffer has no storage yet (data is NULL), and neither NULL + 0 nor a
+    // NULL memcpy destination is allowed, even for a zero count.
+    if (buffer == NULL || data == NULL || size == 0)
     {
         return;
     }

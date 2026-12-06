@@ -172,9 +172,12 @@ vws_buffer* vrtql_msg_serialize(vrtql_msg* msg)
 
         // Create content
 
+        // Empty content has no data buffer (NULL). mpack copies the bytes
+        // with memcpy, which takes no NULL pointer even for a zero count, so
+        // pass an empty string then, as the JSON arm below does.
         int size  = msg->content->size;
         cstr data = (cstr)msg->content->data;
-        mpack_write_bin(&writer, data, size);
+        mpack_write_bin(&writer, (size > 0) ? data : "", size);
 
         // Close array
         mpack_finish_array(&writer);

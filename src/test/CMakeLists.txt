@@ -302,6 +302,37 @@ endif()
 
 add_test(NAME test_msg_mpack_assert COMMAND test_msg_mpack_assert)
 
+# Empty payloads must be copied without a NULL memcpy argument: an empty
+# unmasked frame through vws_serialize, an empty MessagePack content through
+# vrtql_msg_serialize, a zero-length vws_buffer_append onto a new buffer, and
+# an empty JSON content through vrtql_msg_deserialize. This target compiles
+# websocket.c, message.c, vws.c and the mpack sources itself, with UBSan on
+# this target only where the compiler and runtime support it (the probe links,
+# as for ASan above). static_lib's websocket.o, message.o, vws.o and mpack
+# objects are never pulled. Without UBSan the test still checks the results.
+set(CMAKE_REQUIRED_LINK_OPTIONS "-fsanitize=undefined")
+check_c_compiler_flag("-fsanitize=undefined" HAVE_UBSAN)
+unset(CMAKE_REQUIRED_LINK_OPTIONS)
+
+add_executable(test_null_copy test_null_copy.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/../websocket.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/../message.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/../vws.c ${mpack_files})
+target_include_directories(test_null_copy PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/.. ${PREFIX}/include)
+if(HAVE_UBSAN)
+  target_compile_options(test_null_copy PRIVATE
+    -fsanitize=undefined -fno-sanitize-recover=undefined)
+  target_link_options(test_null_copy PRIVATE -fsanitize=undefined)
+endif()
+target_link_libraries(test_null_copy PRIVATE static_lib ${OS_LIBS} -lm)
+
+if(WIN32)
+  target_link_libraries(test_null_copy PRIVATE ws2_32)
+endif()
+
+add_test(NAME test_null_copy COMMAND test_null_copy)
+
 # the flag helpers must be atomic under concurrent set/clear (reactor vs
 # worker-pool flag words); the deterministic race gate is an external TSan
 # build of the same drive.

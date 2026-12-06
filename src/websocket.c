@@ -872,8 +872,13 @@ vws_buffer* vws_serialize(vws_frame* f)
     }
     else
     {
-        // Copy the payload data without masking
-        memcpy(frame_data + header_size, f->data, payload_length);
+        // Copy the payload data without masking. An empty frame has no data
+        // buffer (f->data is NULL), and memcpy takes no NULL pointer even
+        // for a zero count, so copy only when there is a payload.
+        if (payload_length > 0)
+        {
+            memcpy(frame_data + header_size, f->data, payload_length);
+        }
     }
 
     //> Section 4: Finalizing
