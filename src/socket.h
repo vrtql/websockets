@@ -166,6 +166,33 @@ void vws_socket_dtor(vws_socket* s);
 bool vws_socket_connect(vws_socket* s, cstr host, int port, bool ssl);
 
 /**
+ * @brief Connects like vws_socket_connect, but gives up when a time limit has
+ *        passed.
+ *
+ * The limit covers the TCP connect, the TLS handshake (ssl) and the handshake
+ * hook (the WebSocket upgrade for a vws_cnx). Name lookup is done before the
+ * clock starts, so a host name that is slow to resolve adds to the time; pass a
+ * numeric address to avoid that. When the host has several addresses, the time
+ * left is shared out among the addresses not yet tried. Each handshake read
+ * waits at most the time left when the handshake starts. The socket's own
+ * timeout (vws_socket_set_timeout) is unchanged by the call.
+ *
+ * @param s The socket instance
+ * @param host The host to connect to
+ * @param port The port to connect to
+ * @param ssl Flag to enable/disable SSL
+ * @param timeout_ms The time limit in milliseconds. 0 or less: no limit, the
+ *        same as vws_socket_connect.
+ * @return Returns true if the connection is successful, false otherwise. On
+ *         false, vws.e.code is VE_TIMEOUT if the time limit was reached;
+ *         otherwise it is the error vws_socket_connect reports.
+ *
+ * @ingroup SocketFunctions
+ */
+bool vws_socket_connect_timeout( vws_socket* s, cstr host, int port, bool ssl,
+                                 int timeout_ms );
+
+/**
  * @brief Sets a timeout on a socket read/write operations. The default
  *        timeout is 10 seconds.
  *

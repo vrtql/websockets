@@ -462,6 +462,26 @@ cstr vws_accept_key(cstr key);
 bool vws_connect(vws_cnx* c, cstr uri);
 
 /**
+ * @brief Connects to a specified host URL, giving up when a time limit has
+ *        passed.
+ *
+ * The limit covers the TCP connect, the TLS handshake (wss) and the WebSocket
+ * upgrade, as described for vws_socket_connect_timeout: name lookup is done
+ * before the clock starts, and each upgrade read waits at most the time left
+ * when the upgrade starts.
+ *
+ * @param c The websocket connection.
+ * @param uri The URL of the host to connect to.
+ * @param timeout_ms The time limit in milliseconds. 0 or less: no limit, the
+ *        same as vws_connect.
+ * @return Returns true if the connection is successful, false otherwise. On
+ *         false, vws.e.code is VE_TIMEOUT if the time limit was reached.
+ *
+ * @ingroup ConnectionFunctions
+ */
+bool vws_connect_timeout(vws_cnx* c, cstr uri, int timeout_ms);
+
+/**
  * @brief Attempts to reconnects based on previous URL. If no previous
  * connection was made, this function does nothing and returns false.
  *

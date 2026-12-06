@@ -154,6 +154,33 @@ add_custom_target(test_socket_ssl_leakcheck
   COMMAND valgrind --leak-check=full --show-reachable=yes
           --suppressions=${VWS_VALGRIND_SUPPRESS} ./test_socket_ssl )
 
+# Connect with a time limit (vws_socket_connect_timeout / vws_connect_timeout):
+# TCP, TLS and WebSocket-upgrade limits on loopback, plus a characterisation
+# cell for the old (unlimited) connect. Uses the shared SSL harness for the
+# TLS listener and mongoose for an in-process ws echo server. NOT linked with
+# --wrap=poll: the timed path uses poll. Self-bounded (60 s watchdog). Build
+# with -DCT_OLD_ONLY for the characterisation cell alone (base tree).
+add_executable(test_connect_timeout test_connect_timeout.c ssl_test_util.c
+  util/mongoose.c)
+target_include_directories(test_connect_timeout PRIVATE ${PREFIX}/include)
+target_link_libraries(test_connect_timeout PRIVATE
+  static_test_lib static_lib ${OS_LIBS} -lm)
+
+if(WIN32)
+  target_link_libraries(test_connect_timeout PRIVATE ws2_32)
+elseif(CMAKE_C_COMPILER_ID STREQUAL "GNU" OR CMAKE_C_COMPILER_ID MATCHES "Clang")
+  target_compile_options(test_connect_timeout PRIVATE
+    -Wno-error=implicit-function-declaration)
+endif()
+
+add_test(NAME test_connect_timeout COMMAND test_connect_timeout)
+add_dependencies(test_connect_timeout static_test_lib static_lib)
+
+add_custom_target(test_connect_timeout_leakcheck
+  COMMAND valgrind --leak-check=full --show-reachable=yes
+          --child-silent-after-fork=yes
+          --suppressions=${VWS_VALGRIND_SUPPRESS} ./test_connect_timeout )
+
 # PERMANENT regression gate (ga-fix, we1): the SSL-SIGPIPE seam. Asserts every
 # raw SSL_read/SSL_write in socket.c + async.c lives ONLY inside the shared
 # ssl_read_nosigpipe / ssl_write_nosigpipe guards; FAILS THE BUILD if a future

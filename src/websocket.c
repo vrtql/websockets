@@ -40,6 +40,15 @@
 static bool cnx_connect();
 
 /**
+ * @brief Connect to a websocket server with a time limit (0 or less: none).
+ *
+ * @param c The websocket connection.
+ * @param timeout_ms The time limit in milliseconds.
+ * @return Returns true if the connection is successful, false otherwise.
+ */
+static bool cnx_connect_timeout(vws_cnx* c, int timeout_ms);
+
+/**
  * @brief Generates a new, random WebSocket key for the handshake process.
  *
  * @return A pointer to the generated WebSocket key.
@@ -172,6 +181,11 @@ static void dump_websocket_header(const ws_header* header);
 
 bool cnx_connect(vws_cnx* c)
 {
+    return cnx_connect_timeout(c, 0);
+}
+
+bool cnx_connect_timeout(vws_cnx* c, int timeout_ms)
+{
     // [F4] url_parse() (in vws_connect) can return NULL, and a partial parse
     // can leave protocol/host NULL; guard before every deref below -- host at
     // the check itself, protocol at the strcmp()s, and path/host in
@@ -192,7 +206,8 @@ bool cnx_connect(vws_cnx* c)
         ssl = true;
     }
 
-    return vws_socket_connect((vws_socket*)c, c->url->host, atoi(port), ssl);
+    return vws_socket_connect_timeout( (vws_socket*)c, c->url->host,
+                                       atoi(port), ssl, timeout_ms );
 }
 
 vws_cnx* vws_cnx_new()
@@ -289,6 +304,11 @@ void vws_cnx_set_server_mode(vws_cnx* c)
 
 bool vws_connect(vws_cnx* c, cstr uri)
 {
+    return vws_connect_timeout(c, uri, 0);
+}
+
+bool vws_connect_timeout(vws_cnx* c, cstr uri, int timeout_ms)
+{
     if (c == NULL)
     {
         // Return early if failed to create a connection.
@@ -303,7 +323,7 @@ bool vws_connect(vws_cnx* c, cstr uri)
 
     c->url = (vws_url_data*)url_parse(uri);
 
-    return cnx_connect(c);
+    return cnx_connect_timeout(c, timeout_ms);
 }
 
 bool vws_reconnect(vws_cnx* c)

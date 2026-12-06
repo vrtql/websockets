@@ -18,7 +18,9 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <limits.h>
 #include <string.h>
+#include <time.h>
 
 #include <openssl/rand.h>
 
@@ -106,6 +108,49 @@ static bool socket_set_timeout(vws_sockfd_t fd, int sec);
  * @brief Calls handler for unexpected socket closure.
  */
 static void socket_abnormal_close(vws_socket* c);
+
+/**
+ * @brief Connects a socket, with an optional time limit (shared body of
+ *        vws_socket_connect and vws_socket_connect_timeout).
+ *
+ * @param timeout_ms The time limit in milliseconds; <= 0 means no limit.
+ */
+static bool socket_connect( vws_socket* c, cstr host, int port, bool ssl,
+                            int timeout_ms );
+
+/**
+ * @brief Resolves a host and connects to the first address that answers, in
+ *        non-blocking mode, within a time limit. The clock starts after name
+ *        lookup; the time left is shared out among the addresses not yet
+ *        tried. The returned socket is left in non-blocking mode.
+ *
+ * @param timeout_ms The time limit in milliseconds (> 0).
+ * @param deadline Out: the monotonic ms at which the limit ends.
+ */
+static vws_sockfd_t connect_to_host_timed( const char* host, const char* port,
+                                           int timeout_ms, uint64_t* deadline );
+
+/** @brief Monotonic clock in milliseconds. */
+static uint64_t socket_now_ms(void);
+
+/** @brief Milliseconds left until deadline; 0 once it has passed. */
+static int socket_ms_left(uint64_t deadline);
+
+/**
+ * @brief Waits until fd is ready for events or the deadline passes.
+ *
+ * @return 1 if ready, 0 if the deadline passed, -1 on error.
+ */
+static int socket_wait_until(vws_sockfd_t fd, short events, uint64_t deadline);
+
+/**
+ * @brief Repeats SSL_connect on a non-blocking socket while it asks for more
+ *        input or output, waiting for the socket up to the deadline.
+ *
+ * @param ret The return value of the first SSL_connect call.
+ * @return The return value of the last SSL_connect call.
+ */
+static int socket_ssl_connect_wait(vws_socket* c, int ret, uint64_t deadline);
 
 //------------------------------------------------------------------------------
 //> Socket API
@@ -329,6 +374,17 @@ bool vws_socket_is_connected(vws_socket* c)
 
 bool vws_socket_connect(vws_socket* c, cstr host, int port, bool ssl)
 {
+    return socket_connect(c, host, port, ssl, 0);
+}
+
+bool vws_socket_connect_timeout( vws_socket* c, cstr host, int port, bool ssl,
+                                 int timeout_ms )
+{
+    return socket_connect(c, host, port, ssl, timeout_ms);
+}
+
+bool socket_connect(vws_socket* c, cstr host, int port, bool ssl, int timeout_ms)
+{
     if (c == NULL)
     {
         // Return early if failed to create a connection.
@@ -395,10 +451,29 @@ bool vws_socket_connect(vws_socket* c, cstr host, int port, bool ssl)
 
     char port_str[20];
     sprintf(port_str, "%d", port);
-    c->sockfd = connect_to_host(host, port_str);
+
+    // Monotonic ms at which the time limit ends (timed connect only).
+    uint64_t deadline = 0;
+
+    if (timeout_ms > 0)
+    {
+        c->sockfd = connect_to_host_timed(host, port_str, timeout_ms, &deadline);
+    }
+    else
+    {
+        c->sockfd = connect_to_host(host, port_str);
+    }
 
     if (c->sockfd == VWS_INVALID_SOCKET)
     {
+        if (timeout_ms > 0 && socket_ms_left(deadline) == 0)
+        {
+            // Close first: closing can report its own error (VE_WARN).
+            vws_socket_close(c);
+            vws.error(VE_TIMEOUT, "Connect timed out");
+            return false;
+        }
+
         vws.error(VE_SYS, "Connection failed");
         vws_socket_close(c);
         return false;
@@ -428,8 +503,23 @@ bool vws_socket_connect(vws_socket* c, cstr host, int port, bool ssl)
 
         int ret = SSL_connect(c->ssl);
 
+        if (timeout_ms > 0)
+        {
+            // Non-blocking socket: finish the TLS handshake by the deadline.
+            ret = socket_ssl_connect_wait(c, ret, deadline);
+        }
+
         if (ret <= 0)
         {
+            if (timeout_ms > 0 && socket_ms_left(deadline) == 0)
+            {
+                // Close first: SSL_shutdown on the unfinished handshake
+                // reports its own error (VE_WARN) in vws_socket_close.
+                vws_socket_close(c);
+                vws.error(VE_TIMEOUT, "Connect timed out");
+                return false;
+            }
+
             char err_msg[128];
             int ssl_err = SSL_get_error(c->ssl, ret);
             snprintf( err_msg,
@@ -465,7 +555,37 @@ bool vws_socket_connect(vws_socket* c, cstr host, int port, bool ssl)
     // Check if handshake handler is registered
     if (c->hs != NULL)
     {
-        if (c->hs(c) == false)
+        if (timeout_ms > 0)
+        {
+            // Each handshake read and write waits at most the time left; the
+            // socket's own timeout is restored afterwards.
+            int saved_timeout = c->timeout;
+            int left          = socket_ms_left(deadline);
+
+            if (left > 0 && (c->timeout < 0 || c->timeout > left))
+            {
+                c->timeout = left;
+            }
+
+            bool hs_ok = (left > 0) && c->hs(c);
+            c->timeout = saved_timeout;
+
+            if (hs_ok == false)
+            {
+                if (socket_ms_left(deadline) == 0)
+                {
+                    // Close first: closing can report its own error.
+                    vws_socket_close(c);
+                    vws.error(VE_TIMEOUT, "Connect timed out");
+                    return false;
+                }
+
+                vws.error(VE_SYS, "Handshake failed");
+                vws_socket_close(c);
+                return false;
+            }
+        }
+        else if (c->hs(c) == false)
         {
             vws.error(VE_SYS, "Handshake failed");
             vws_socket_close(c);
@@ -1334,6 +1454,343 @@ vws_sockfd_t connect_to_host(const char* host, const char* port)
     if (vws.tracelevel >= VT_SERVICE)
     {
         vws.trace(VL_INFO, "connect_to_host(): leave");
+    }
+
+    return sockfd;
+}
+
+uint64_t socket_now_ms(void)
+{
+    #if defined(__windows__)
+
+    return (uint64_t)GetTickCount64();
+
+    #else
+
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+
+    #endif
+}
+
+int socket_ms_left(uint64_t deadline)
+{
+    uint64_t now = socket_now_ms();
+
+    if (now >= deadline)
+    {
+        return 0;
+    }
+
+    uint64_t left = deadline - now;
+
+    return (left > (uint64_t)INT_MAX) ? INT_MAX : (int)left;
+}
+
+int socket_wait_until(vws_sockfd_t fd, short events, uint64_t deadline)
+{
+    while (true)
+    {
+        int left = socket_ms_left(deadline);
+
+        if (left == 0)
+        {
+            return 0;
+        }
+
+        #if defined(__windows__)
+
+        WSAPOLLFD pfd;
+        pfd.fd      = fd;
+        pfd.events  = events;
+        pfd.revents = 0;
+
+        int rc = WSAPoll(&pfd, 1, left);
+
+        if (rc == SOCKET_ERROR)
+        {
+            return -1;
+        }
+
+        #else
+
+        struct pollfd pfd;
+        pfd.fd      = fd;
+        pfd.events  = events;
+        pfd.revents = 0;
+
+        int rc = poll(&pfd, 1, left);
+
+        if (rc == -1)
+        {
+            if (errno == EINTR)
+            {
+                continue;
+            }
+
+            return -1;
+        }
+
+        #endif
+
+        if (rc > 0)
+        {
+            return 1;
+        }
+
+        // rc == 0: loop and check the deadline again.
+    }
+}
+
+int socket_ssl_connect_wait(vws_socket* c, int ret, uint64_t deadline)
+{
+    while (ret <= 0)
+    {
+        int   err = SSL_get_error(c->ssl, ret);
+        short events;
+
+        if (err == SSL_ERROR_WANT_READ)
+        {
+            events = POLLIN;
+        }
+        else if (err == SSL_ERROR_WANT_WRITE)
+        {
+            events = POLLOUT;
+        }
+        else
+        {
+            break;
+        }
+
+        if (socket_wait_until(c->sockfd, events, deadline) != 1)
+        {
+            break;
+        }
+
+        ret = SSL_connect(c->ssl);
+    }
+
+    return ret;
+}
+
+// Returns the pending error of a non-blocking connect (0 = connected), or -1 if
+// it cannot be read.
+static int socket_connect_error(vws_sockfd_t fd)
+{
+    int       err = 0;
+    socklen_t len = sizeof(err);
+
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char*)&err, &len) != 0)
+    {
+        return -1;
+    }
+
+    return err;
+}
+
+vws_sockfd_t connect_to_host_timed( const char* host, const char* port,
+                                    int timeout_ms, uint64_t* deadline )
+{
+    vws_sockfd_t sockfd = VWS_INVALID_SOCKET;
+
+    if (vws.tracelevel >= VT_SERVICE)
+    {
+        vws.trace(VL_INFO, "connect_to_host_timed(): enter");
+    }
+
+    #if defined(__linux__) || defined(__bsd__) || defined(__sunos__)
+
+    // Resolve the host (outside the time limit)
+    struct addrinfo hints, *res, *res0;
+    int error;
+
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family   = PF_UNSPEC; // Accept any family (IPv4 or IPv6)
+    hints.ai_socktype = SOCK_STREAM;
+
+    error = getaddrinfo(host, port, &hints, &res0);
+
+    // The clock starts now.
+    *deadline = socket_now_ms() + (uint64_t)timeout_ms;
+
+    if (error)
+    {
+        if (vws.tracelevel > 0)
+        {
+            cstr msg = gai_strerror(error);
+            vws.trace(VL_ERROR, "getaddrinfo failed: %s: %s", host, msg);
+        }
+
+        vws.error(VE_SYS, "getaddrinfo() failed");
+
+        return VWS_INVALID_SOCKET;
+    }
+
+    size_t n = 0;
+    for (res = res0; res; res = res->ai_next)
+    {
+        n++;
+    }
+
+    size_t i = 0;
+    for (res = res0; res; res = res->ai_next, i++)
+    {
+        int left = socket_ms_left(*deadline);
+
+        if (left == 0)
+        {
+            break;
+        }
+
+        // Share the time left among the addresses not yet tried, so one
+        // address that does not answer cannot use all of it.
+        int share = left / (int)(n - i);
+        uint64_t until = socket_now_ms() + (uint64_t)(share > 0 ? share : 1);
+
+        sockfd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+
+        if (sockfd == VWS_INVALID_SOCKET)
+        {
+            vws.error(VE_SYS, "Failed to create socket");
+            continue;
+        }
+
+        if (vws_socket_set_nonblocking(sockfd) == false)
+        {
+            close(sockfd);
+            sockfd = VWS_INVALID_SOCKET;
+            continue;
+        }
+
+        if (connect(sockfd, res->ai_addr, res->ai_addrlen) == 0)
+        {
+            break;
+        }
+
+        if ( (errno == EINPROGRESS || errno == EINTR) &&
+             socket_wait_until(sockfd, POLLOUT, until) == 1 &&
+             socket_connect_error(sockfd) == 0 )
+        {
+            break; // Connected
+        }
+
+        close(sockfd);
+        sockfd = VWS_INVALID_SOCKET;
+
+        vws.error(VE_SYS, "Failed to connect");
+    }
+
+    freeaddrinfo(res0); // Free the addrinfo structure for this host
+
+    #elif defined(__windows__)
+
+    WSADATA wsaData;
+    struct addrinfo *result = NULL, *ptr = NULL, hints;
+    sockfd = VWS_INVALID_SOCKET;
+
+    // Initialize Winsock
+    if (WSAStartup(MAKEWORD(2,2), &wsaData) != 0)
+    {
+        *deadline = socket_now_ms() + (uint64_t)timeout_ms;
+        vws.error(VE_SYS, "WSAStartup failed");
+        return VWS_INVALID_SOCKET;
+    }
+
+    ZeroMemory(&hints, sizeof(hints));
+    hints.ai_family   = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+
+    // Resolve the server address and port (outside the time limit)
+    int error = getaddrinfo(host, port, &hints, &result);
+
+    // The clock starts now.
+    *deadline = socket_now_ms() + (uint64_t)timeout_ms;
+
+    if (error != 0)
+    {
+        vws.error(VE_SYS, "getaddrinfo failed\n");
+        return VWS_INVALID_SOCKET;
+    }
+
+    size_t n = 0;
+    for (ptr = result; ptr != NULL; ptr = ptr->ai_next)
+    {
+        n++;
+    }
+
+    size_t i = 0;
+    for (ptr = result; ptr != NULL; ptr = ptr->ai_next, i++)
+    {
+        int left = socket_ms_left(*deadline);
+
+        if (left == 0)
+        {
+            break;
+        }
+
+        // Share the time left among the addresses not yet tried.
+        int share = left / (int)(n - i);
+        uint64_t until = socket_now_ms() + (uint64_t)(share > 0 ? share : 1);
+
+        // Create a SOCKET for connecting to server
+        sockfd = socket(ptr->ai_family, ptr->ai_socktype, ptr->ai_protocol);
+
+        if (sockfd == VWS_INVALID_SOCKET)
+        {
+            char buf[256];
+            int e = WSAGetLastError();
+            snprintf(buf, sizeof(buf), "socket failed with error: %ld", e);
+            vws.error(VE_RT, "%s", buf);
+
+            freeaddrinfo(result);
+            WSACleanup();
+            return VWS_INVALID_SOCKET;
+        }
+
+        if (vws_socket_set_nonblocking(sockfd) == false)
+        {
+            closesocket(sockfd);
+            sockfd = VWS_INVALID_SOCKET;
+            continue;
+        }
+
+        if (connect(sockfd, ptr->ai_addr, (int)ptr->ai_addrlen) == 0)
+        {
+            break;
+        }
+
+        if ( WSAGetLastError() == WSAEWOULDBLOCK &&
+             socket_wait_until(sockfd, POLLOUT, until) == 1 &&
+             socket_connect_error(sockfd) == 0 )
+        {
+            break; // Connected
+        }
+
+        closesocket(sockfd);
+        sockfd = VWS_INVALID_SOCKET;
+    }
+
+    freeaddrinfo(result);
+
+    if (sockfd == VWS_INVALID_SOCKET)
+    {
+        vws.error(VE_SYS, "Unable to connect to host");
+        WSACleanup();
+        return VWS_INVALID_SOCKET;
+    }
+
+    #else
+    #error Platform not supported
+    #endif
+
+    vws.success();
+
+    if (vws.tracelevel >= VT_SERVICE)
+    {
+        vws.trace(VL_INFO, "connect_to_host_timed(): leave");
     }
 
     return sockfd;
