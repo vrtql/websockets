@@ -93,7 +93,12 @@ get_part (const char* url, const char *format, int l) {
     return NULL;
   }
 
+  // format is always one of the literal scan patterns passed by the callers
+  // in this file.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-nonliteral"
   sscanf(fmt_url, format, tmp);
+#pragma GCC diagnostic pop
 
   if (0 != strcmp(tmp, tmp_url)) {
     has = true;
@@ -199,8 +204,11 @@ url_parse (char* url) {
     url_free(data);
     return NULL;
   }
-  const char *fmt = (is_ssh)? "%s" : "/%s";
-  sprintf(path, fmt, tmp_path);
+  if (is_ssh) {
+    sprintf(path, "%s", tmp_path);
+  } else {
+    sprintf(path, "/%s", tmp_path);
+  }
   data->path = path;
 
   char *pathname = (char *) malloc((strlen(tmp_path) + 2));
@@ -398,7 +406,6 @@ url_get_path (const char* url) {
     return NULL;
   }
 
-  const char *fmt = (is_ssh)? "%s" : "/%s";
   char *path = (char *) malloc(strlen(tmp_path)+2);
 
   // [vws U6] raw malloc was unchecked; sprintf into NULL is UB.
@@ -410,7 +417,11 @@ url_get_path (const char* url) {
     return NULL;
   }
 
-  sprintf(path, fmt, tmp_path);
+  if (is_ssh) {
+    sprintf(path, "%s", tmp_path);
+  } else {
+    sprintf(path, "/%s", tmp_path);
+  }
 
   free(auth);
   free(protocol);

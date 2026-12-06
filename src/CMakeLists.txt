@@ -6,6 +6,20 @@ if (CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
   add_definitions(-fPIC -W -DMG_ENABLE_LINES -DMG_ENABLE_OPENSSL)
   add_compile_options(-Werror)
   add_compile_options(-Wimplicit-function-declaration)
+  add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wformat=2)
+  add_compile_options(-fstack-protector-strong)
+
+  # _FORTIFY_SOURCE needs an optimising build, so it is added for Release and
+  # RelWithDebInfo only. Undefine first: some toolchains predefine it.
+  set(VWS_OPT_BUILD "$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>")
+  add_compile_options("$<${VWS_OPT_BUILD}:-U_FORTIFY_SOURCE>")
+  add_compile_options("$<${VWS_OPT_BUILD}:-D_FORTIFY_SOURCE=2>")
+endif()
+
+# Full RELRO (read-only relocations, immediate binding) for libraries and
+# executables. ELF/GNU ld only.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_link_options(-Wl,-z,relro -Wl,-z,now)
 endif()
 
 if (CMAKE_C_COMPILER_ID MATCHES "GNU")

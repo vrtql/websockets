@@ -3200,7 +3200,6 @@ void svr_on_connect(uv_stream_t* socket, int status)
 void svr_on_read(uv_stream_t* c, ssize_t nread, const uv_buf_t* buf)
 {
     vws_cinfo* cinfo    = (vws_cinfo*)c->data;
-    vws_svr_cnx* cnx    = cinfo->cnx;
     vws_tcp_svr* server = cinfo->server;
     vws_cid_t cid       = cinfo->cid;
 
@@ -3266,7 +3265,6 @@ void svr_on_timer_close(uv_handle_t* handle)
 void svr_on_close(uv_handle_t* handle)
 {
     vws_cinfo* cinfo    = (vws_cinfo*)handle->data;
-    vws_svr_cnx* cnx    = cinfo->cnx;
     vws_tcp_svr* server = cinfo->server;
     vws_cid_t cid       = cinfo->cid;
 
@@ -3785,7 +3783,6 @@ void ws_svr_client_disconnect(vws_svr_cnx* c)
 // Runs in uv_thread()
 void ws_svr_client_read(vws_svr_cnx* cnx, ssize_t size, const uv_buf_t* buf)
 {
-    vws_svr* server = (vws_svr*)cnx->server;
     vws_cnx* c      = (vws_cnx*)cnx->data;
 
     // Add to client socket buffer

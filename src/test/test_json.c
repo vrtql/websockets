@@ -6,8 +6,6 @@
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wunused-parameter"
 
 CTEST_DATA(test)
 {
@@ -40,7 +38,8 @@ CTEST2(test, read)
 
     ASSERT_TRUE(yyjson_get_type(root) == YYJSON_TYPE_OBJ);
 
-    printf("name: %s\n", yyjson_get_str(name));
+    const char* name_str = yyjson_get_str(name);
+    printf("name: %s\n", name_str ? name_str : "(null)");
     printf("name length:%d\n", (int)yyjson_get_len(name));
 
     // Get root["star"]
@@ -95,4 +94,3 @@ int main(int argc, cstr argv[])
 }
 
 #pragma GCC diagnostic pop
-#pragma clang diagnostic pop

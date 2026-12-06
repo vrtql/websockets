@@ -110,7 +110,7 @@ endforeach(x)
 # The async reactor test needs the shared SSL test harness (ssl_test_util.c:
 # D1 localhost-cert trust + the BIO-pair / real-fd TLS control servers) and the
 # mongoose ws/wss echo peer, so it builds outside the single-source loop above.
-add_executable(test_async test_async.c ssl_test_util.c util/mongoose.c)
+add_executable(test_async test_async.c ssl_test_util.c util/mongoose.c ../async.c)
 target_include_directories(test_async PRIVATE ${PREFIX}/include)
 target_link_libraries(test_async PRIVATE static_test_lib static_lib ${OS_LIBS} -lm)
 # Fault injection (literal-100% coverage of async.c's error/defensive arms): the
@@ -118,6 +118,11 @@ target_link_libraries(test_async PRIVATE static_test_lib static_lib ${OS_LIBS} -
 target_link_options(test_async PRIVATE
   -Wl,--wrap=calloc -Wl,--wrap=socketpair
   -Wl,--wrap=recv -Wl,--wrap=send -Wl,--wrap=poll)
+# --wrap replaces calls to the plain libc names only. _FORTIFY_SOURCE can turn
+# some of them into checked variants (poll -> __poll_chk), which the wraps do
+# not see. So this binary, and the copy of async.c compiled into it above
+# (linked ahead of libvws.a), are built without it.
+target_compile_options(test_async PRIVATE -U_FORTIFY_SOURCE)
 
 if(WIN32)
   target_link_libraries(test_async PRIVATE ws2_32)

@@ -124,8 +124,6 @@ void vws_trace_lock()
 
 #else
 
-    pthread_t tid = pthread_self();
-
     if (pthread_mutex_lock(&log_mutex) != 0)
     {
         vws_error_default_submit(VE_SYS, "pthread_mutex_lock failed");
@@ -757,6 +755,7 @@ void vws_map_remove(struct sc_map_str* map, cstr key)
         cstr k; cstr vv;
         sc_map_foreach(map, k, vv)
         {
+            (void)vv;
             if (strcmp(k, key) == 0)
             {
                 stored_key = k;

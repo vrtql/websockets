@@ -64,8 +64,6 @@ restart:
         vws.trace(VL_ERROR, "[client]: faile to connect");
     }
 
-    cstr payload = "payload";
-
     int i = 0;
     while (true)
     {
@@ -100,7 +98,7 @@ restart:
 
         while (reply->done == false)
         {
-            vws_http_msg_parse(reply, s->buffer->data, s->buffer->size);
+            vws_http_msg_parse(reply, (cstr)s->buffer->data, s->buffer->size);
         }
 
         ASSERT_TRUE(reply->done == true);

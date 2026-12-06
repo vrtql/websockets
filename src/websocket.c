@@ -49,16 +49,6 @@ static bool cnx_connect();
 static char* generate_websocket_key();
 
 /**
- * @brief Extracts the WebSocket accept key from a server's handshake response.
- *
- * @param  response The server's handshake response.
- * @return A pointer to the extracted WebSocket accept key.
- *
- * @ingroup ConnectionFunctions
- */
-static char* extract_websocket_accept_key(const char* response);
-
-/**
  * @brief Verifies the server's handshake response using the client's original
  *        key.
  *
@@ -345,17 +335,6 @@ bool socket_handshake(vws_socket* s)
     vws_cnx* c = (vws_cnx*)s;
 
     // Send the WebSocket handshake request
-    const char* rt =
-        "GET %s HTTP/1.1\r\n"
-        "Host: %s\r\n"
-        "Cache-Control: no-cache\r\n"
-        "Origin: %s\r\n"
-        "Upgrade: websocket\r\n"
-        "Connection: Upgrade\r\n"
-        "Sec-WebSocket-Key: %s\r\n"
-        "Sec-WebSocket-Version: 13\r\n"
-        "\r\n";
-
     char req[MAX_BUFFER_SIZE];
 
     // [F11] c->key can be NULL if RAND_bytes failed in the ctor, and a partial
@@ -367,8 +346,17 @@ bool socket_handshake(vws_socket* s)
         return false;
     }
 
-    int req_len = snprintf(req, sizeof(req), rt, c->url->path, c->url->host,
-                           c->url->href, c->key);
+    int req_len = snprintf(req, sizeof(req),
+                           "GET %s HTTP/1.1\r\n"
+                           "Host: %s\r\n"
+                           "Cache-Control: no-cache\r\n"
+                           "Origin: %s\r\n"
+                           "Upgrade: websocket\r\n"
+                           "Connection: Upgrade\r\n"
+                           "Sec-WebSocket-Key: %s\r\n"
+                           "Sec-WebSocket-Version: 13\r\n"
+                           "\r\n",
+                           c->url->path, c->url->host, c->url->href, c->key);
 
     // [F11] Detect truncation: snprintf returns the length it WOULD have
     // written, so a long URL (~1 KiB) would otherwise send a malformed request.
@@ -1232,8 +1220,8 @@ cstr vws_accept_key(cstr key)
     size_t input_length        = key_length + guid_length;
     char* input                = (char*)vws.malloc(input_length + 1);
 
-    strncpy(input, key, key_length);
-    strncpy(input + key_length, websocket_guid, guid_length);
+    memcpy(input, key, key_length);
+    memcpy(input + key_length, websocket_guid, guid_length);
     input[input_length] = '\0';
 
     // Compute the SHA-1 hash of the concatenated value

@@ -328,16 +328,6 @@ static void* sys_map_get(vrtql_rpc_map* map, cstr key);
  */
 static void sys_map_set(vrtql_rpc_map* map, cstr key, void* value);
 
-/**
- * @brief Removes a key-value pair from the map using a string key.
- *
- * If the key exists in the map, it will be removed along with its associated value.
- *
- * @param map The map from which to remove the key-value pair.
- * @param key The string key to use for removal.
- */
-static void sys_map_clear(vrtql_rpc_map* map, cstr key, vrtql_rpc_map_free cb);
-
 //------------------------------------------------------------------------------
 // Server-side API
 //------------------------------------------------------------------------------
@@ -372,6 +362,7 @@ void vrtql_rpc_module_free(vrtql_rpc_module* m)
         cstr key; vrtql_rpc_call* call;
         sc_map_foreach(&m->calls, key, call)
         {
+            (void)call;
             vws.free(key);
         }
 
@@ -640,19 +631,5 @@ void sys_map_set(vrtql_rpc_map* map, cstr key, void* value)
     {
         vws.free(old);
     }
-}
-
-void sys_map_clear(vrtql_rpc_map* map, cstr key, vrtql_rpc_map_free cb)
-{
-    // See if we have an existing entry
-    cstr v = sc_map_get_sv(map, key);
-
-    if (sc_map_found(map) == true)
-    {
-        // Call callback function to cleanup
-        cb(v);
-    }
-
-    sc_map_del_sv(map, key);
 }
 

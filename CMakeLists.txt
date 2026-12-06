@@ -39,7 +39,11 @@ configure_file( ${CMAKE_CURRENT_SOURCE_DIR}/src/ruby/config/vrtql-ws.gemspec.in
 configure_file( ${CMAKE_CURRENT_SOURCE_DIR}/src/ruby/scripts/common.sh.in
                 ${CMAKE_CURRENT_SOURCE_DIR}/src/ruby/scripts/common.sh )
 
-set(CMAKE_BUILD_TYPE "Debug")
+# Debug is the default; a build type given on the command line
+# (-DCMAKE_BUILD_TYPE=Release) is kept.
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE "Debug" CACHE STRING "Build type" FORCE)
+endif()
 
 find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED)

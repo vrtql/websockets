@@ -12,8 +12,6 @@ cstr content     = "Lorem ipsum dolor sit amet";
 
 void process(vws_svr_data* req, void* ctx)
 {
-    vws_tcp_svr* server = req->server;
-
     vws.trace(VL_INFO, "process (%p)", req);
 
     //> Prepare the response: echo the data back

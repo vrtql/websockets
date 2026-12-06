@@ -143,7 +143,6 @@ vws_buffer* vrtql_msg_serialize(vrtql_msg* msg)
 
         // Initialize writer
 
-        cstr key; cstr value;
         mpack_writer_t writer;
         mpack_writer_init_growable(&writer, (char**)&buffer->data, &buffer->size);
 
@@ -216,7 +215,6 @@ vws_buffer* vrtql_msg_serialize(vrtql_msg* msg)
 
         // Generate routing
         yyjson_mut_val* routing = yyjson_mut_arr_add_obj(doc, root);
-        cstr key; cstr value;
         for (size_t i = 0; i < msg->routing->used; i++)
         {
             yyjson_mut_obj_add_str( doc,
@@ -499,7 +497,6 @@ vws_buffer* vrtql_msg_repr(vrtql_msg* msg)
 
     // Generate routing
     yyjson_mut_val* routing = yyjson_mut_arr_add_obj(doc, root);
-    cstr key; cstr value;
 
     for (size_t i = 0; i < msg->routing->used; i++)
     {
@@ -539,7 +536,7 @@ vws_buffer* vrtql_msg_repr(vrtql_msg* msg)
     }
 
     // Null terminate
-    vws_buffer_append(buffer, "\0", 1);
+    vws_buffer_append(buffer, (ucstr)"\0", 1);
 
     return buffer;
 }

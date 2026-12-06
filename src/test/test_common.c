@@ -10,8 +10,6 @@
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wunused-parameter"
 
 
 CTEST_DATA(test)
@@ -306,4 +304,3 @@ int main(int argc, const char* argv[])
 }
 
 #pragma GCC diagnostic pop
-#pragma clang diagnostic pop

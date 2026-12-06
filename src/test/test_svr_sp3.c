@@ -86,7 +86,8 @@ CTEST(inetd, echo_and_autostop)
     // GREEN after the inetd_run fix.
 
     // Echo round-trip over the raw client fd.
-    write(client, "hi", 2);
+    ssize_t wn = write(client, "hi", 2);
+    (void)wn;
     char buf[16];
     vws_msleep(100);
     ssize_t n = read(client, buf, sizeof(buf));
