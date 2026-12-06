@@ -780,7 +780,8 @@ int32_t msg_parse_content(mpack_reader_t* reader, vws_buffer* buffer)
         return -1;
     }
 
-    uint32_t length = mpack_tag_str_length(&tag);
+    uint32_t length = (type == mpack_type_bin) ? mpack_tag_bin_length(&tag)
+                                               : mpack_tag_str_length(&tag);
 
     if (length == 0)
     {

@@ -282,6 +282,26 @@ endif()
 
 add_test(NAME test_msg_json_empty COMMAND test_msg_json_empty)
 
+# MessagePack content of either tag type (bin, str) must deserialize with the
+# mpack asserts live: msg_parse_content takes the length with the accessor for
+# the tag's own type. This target compiles message.c and the mpack sources
+# itself with MPACK_DEBUG=1 on this target only, so static_lib's message.o and
+# mpack objects are never pulled. Read and write tracking stay off: this
+# test is about the length accessor only.
+add_executable(test_msg_mpack_assert test_msg_mpack_assert.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/../message.c ${mpack_files})
+target_compile_definitions(test_msg_mpack_assert PRIVATE
+  MPACK_DEBUG=1 MPACK_READ_TRACKING=0 MPACK_WRITE_TRACKING=0)
+target_include_directories(test_msg_mpack_assert PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/.. ${PREFIX}/include)
+target_link_libraries(test_msg_mpack_assert PRIVATE static_lib ${OS_LIBS} -lm)
+
+if(WIN32)
+  target_link_libraries(test_msg_mpack_assert PRIVATE ws2_32)
+endif()
+
+add_test(NAME test_msg_mpack_assert COMMAND test_msg_mpack_assert)
+
 # the flag helpers must be atomic under concurrent set/clear (reactor vs
 # worker-pool flag words); the deterministic race gate is an external TSan
 # build of the same drive.
