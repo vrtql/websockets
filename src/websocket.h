@@ -28,6 +28,16 @@ extern "C" {
 // from app.conf).
 #define VWS_MAX_MESSAGE_SIZE (64u * 1024u * 1024u)  // 64 MiB
 
+// Maximum number of non-final (fin=0) frames in one in-progress message,
+// counting the arriving frame. Counted per frame, independent of payload size,
+// so zero-length and tiny fragments are bounded as well as large ones. The
+// non-final frame that would reach this count is not queued and the peer is
+// sent a 1009 (Message Too Big) close. Compile-time value used inside libvws:
+// change it by defining VWS_MAX_MESSAGE_FRAMES when building vws.
+#ifndef VWS_MAX_MESSAGE_FRAMES
+#define VWS_MAX_MESSAGE_FRAMES 1024u
+#endif
+
 //------------------------------------------------------------------------------
 // Connection state / close codes (public: server.c and callers reference these)
 //------------------------------------------------------------------------------
@@ -414,6 +424,12 @@ typedef struct vws_cnx
     /**< True while a fragmented message is open: a TEXT/BINARY frame
          with FIN=0 was queued and its FIN=1 continuation has not come. */
     bool msg_open;
+
+    /**< Number of non-final (fin=0) frames queued for the in-progress
+         message; reset when the message completes (fin=1). A non-final frame
+         that would bring the count to VWS_MAX_MESSAGE_FRAMES is not queued:
+         the peer is sent a 1009 close and the connection is closed. */
+    size_t msg_frames;
 
 } vws_cnx;
 

@@ -717,6 +717,18 @@ if(BUILD_SERVER)
   add_test(NAME test_svr_msgflood COMMAND test_svr_msgflood)
   add_dependencies(test_svr_msgflood static_test_lib static_lib)
 
+  # Frame-count bound on one fragmented message: a flood of zero-length
+  # non-final frames gets a 1009 close at frame VWS_MAX_MESSAGE_FRAMES on both
+  # the server path (#includes server.c) and the client path (libvws
+  # process_frame), plus controls that still deliver.
+  add_executable(test_ws_msgframes test_ws_msgframes.c)
+  target_include_directories(test_ws_msgframes PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/.. ${PREFIX}/include)
+  target_link_libraries(test_ws_msgframes PRIVATE
+    static_test_lib static_lib ${OS_LIBS} -lm)
+  add_test(NAME test_ws_msgframes COMMAND test_ws_msgframes)
+  add_dependencies(test_ws_msgframes static_test_lib static_lib)
+
   # SV1 regression pin: the server-side frame handler (ws_svr_process_frame) must
   # bump last_active on any inbound frame and clear ping_outstanding on a PONG,
   # else the uv_thread heartbeat sweep closes HEALTHY peer links ~every 30s on the

@@ -3627,8 +3627,9 @@ void ws_svr_process_frame(vws_cnx* c, vws_frame* f)
                 vws_set_flag(&c->flags, CNX_CLOSING);
                 svr_cnx_reply_and_close(cnx, response);
                 vws_frame_free(f);
-                c->msg_bytes = 0;
-                c->msg_open  = false;
+                c->msg_bytes  = 0;
+                c->msg_frames = 0;
+                c->msg_open   = false;
 
                 break;
             }
@@ -3650,7 +3651,14 @@ void ws_svr_process_frame(vws_cnx* c, vws_frame* f)
             {
                 reassembly_cap = c->max_message_size;
             }
-            if (c->msg_bytes > reassembly_cap)
+            // Frame-count bound (twin of websocket.c process_frame): a
+            // non-final frame that would be the VWS_MAX_MESSAGE_FRAMES-th
+            // non-final frame of the message (the arriving frame is counted)
+            // gets the same 1009 close, whatever the payload sizes, including
+            // zero-length frames.
+            bool too_many_frames =
+                (f->fin == 0) && (c->msg_frames + 1 >= VWS_MAX_MESSAGE_FRAMES);
+            if (too_many_frames || c->msg_bytes > reassembly_cap)
             {
                 vws_buffer* buffer = svr_reply_close(WS_CLOSE_TOO_BIG);
                 vws_svr_data* response =
@@ -3661,8 +3669,9 @@ void ws_svr_process_frame(vws_cnx* c, vws_frame* f)
                 vws_set_flag(&c->flags, CNX_CLOSING);
                 svr_cnx_reply_and_close(cnx, response);
                 vws_frame_free(f);
-                c->msg_bytes = 0;
-                c->msg_open  = false;
+                c->msg_bytes  = 0;
+                c->msg_frames = 0;
+                c->msg_open   = false;
 
                 break;
             }
@@ -3671,10 +3680,16 @@ void ws_svr_process_frame(vws_cnx* c, vws_frame* f)
             sc_queue_add_first(&c->queue, f);
             c->msg_open = (f->fin == 0);
 
-            // Message complete: reset the aggregate for the next message.
-            if (f->fin == 1)
+            if (f->fin == 0)
             {
-                c->msg_bytes = 0;
+                c->msg_frames++;
+            }
+            else
+            {
+                // Message complete: reset the aggregate and the frame count
+                // for the next message.
+                c->msg_bytes  = 0;
+                c->msg_frames = 0;
             }
 
             break;
