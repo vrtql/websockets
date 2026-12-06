@@ -929,6 +929,46 @@ fs_t vws_deserialize(ucstr data, size_t size, vws_frame* f, size_t* consumed)
     f->mask = (data[1] >> 7) & 0x01;
     f->size = data[1] & 0x7F;
 
+    // Header checks (RFC 6455 5.2, 5.5). No extension is negotiated, so the
+    // reserved bits RSV1-3 must be zero. The opcode must be a defined one.
+    // A control frame (opcode 0x8-0xF) must not be fragmented and must carry a
+    // payload of at most 125 bytes, i.e. a 7-bit length (126/127 select an
+    // extended length). Any violation is malformed: FRAME_ERROR, which fails
+    // the connection (the ingress sends a 1002 close where it owns the
+    // socket). Checked before the length is read, so no payload is waited for
+    // or allocated.
+    if ((data[0] & 0x70) != 0)
+    {
+        return FRAME_ERROR;
+    }
+
+    switch (f->opcode)
+    {
+        case CONTINUATION_FRAME:
+        case TEXT_FRAME:
+        case BINARY_FRAME:
+        {
+            break;
+        }
+
+        case CLOSE_FRAME:
+        case PING_FRAME:
+        case PONG_FRAME:
+        {
+            if (f->fin == 0 || f->size > 125)
+            {
+                return FRAME_ERROR;
+            }
+
+            break;
+        }
+
+        default:
+        {
+            return FRAME_ERROR;
+        }
+    }
+
     // Check if the payload length requires additional bytes
     size_t size_bytes = 0;
     if (f->size == 126)

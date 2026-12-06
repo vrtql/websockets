@@ -362,6 +362,186 @@ CTEST(svr_msgflood, frag_control_frame_inside)
     alarm(0);
 }
 
+//------------------------------------------------------------------------------
+// frame header checks, through the real ingress: bytes go
+// into the cnx input buffer and vws_cnx_ingress parses them (vws_deserialize)
+// and hands each frame to ws_svr_process_frame. Client frames are masked with
+// key 00 00 00 00, so the payload bytes stay literal.
+//------------------------------------------------------------------------------
+
+static ssize_t ingress_bytes(vws_cnx* c, const unsigned char* bytes, size_t n)
+{
+    vws_buffer_append(c->base.buffer, (ucstr)bytes, n);
+    return vws_cnx_ingress(c);
+}
+
+CTEST(svr_msgflood, hdr_ingress_masked_ok)
+{
+    alarm(WATCHDOG_SECONDS);
+
+    vws_tcp_svr* s = vws_tcp_svr_new(2, 0, 0);
+    ASSERT_TRUE(s != NULL);
+    vws_svr_cnx svr_cnx;
+    vws_cnx* c = make_server_cnx(s, &svr_cnx);
+    capture_reset();
+    s->on_data_out = capture_data_out;
+
+    unsigned char bytes[] = { 0x81, 0x82, 0x00, 0x00, 0x00, 0x00, 'h', 'i' };
+    ssize_t rc = ingress_bytes(c, bytes, sizeof(bytes));
+
+    ASSERT_TRUE(rc > 0);
+    ASSERT_TRUE((c->flags & CNX_CLOSING) == 0);
+    ASSERT_EQUAL(0, captured_count);
+
+    vws_msg* m = vws_msg_pop(c);
+    ASSERT_TRUE(m != NULL);
+    ASSERT_EQUAL(TEXT_FRAME, m->opcode);
+    ASSERT_DATA((const unsigned char*)"hi", 2, m->data->data, m->data->size);
+    vws_msg_free(m);
+
+    drain_and_free(c, s);
+    alarm(0);
+}
+
+CTEST(svr_msgflood, hdr_ping_oversize)
+{
+    alarm(WATCHDOG_SECONDS);
+
+    vws_tcp_svr* s = vws_tcp_svr_new(2, 0, 0);
+    ASSERT_TRUE(s != NULL);
+    vws_svr_cnx svr_cnx;
+    vws_cnx* c = make_server_cnx(s, &svr_cnx);
+    capture_reset();
+    s->on_data_out = capture_data_out;
+
+    unsigned char bytes[8 + 126];
+    bytes[0] = 0x89;
+    bytes[1] = 0xFE;
+    bytes[2] = 0x00;
+    bytes[3] = 0x7E;
+    memset(bytes + 4, 0x00, 4);
+    memset(bytes + 8, 'p', 126);
+    ssize_t rc = ingress_bytes(c, bytes, sizeof(bytes));
+
+    if (captured_count > 0)
+    {
+        int code = 0;
+        printf("hdr_ping_oversize: captured opcode=%d size=%d\n",
+               captured_opcode(&code), (int)captured_size);
+    }
+
+    ASSERT_EQUAL(-1, (int)rc);
+    ASSERT_TRUE((c->flags & CNX_CLOSING) != 0);
+    ASSERT_EQUAL(0, captured_count);
+
+    drain_and_free(c, s);
+    alarm(0);
+}
+
+CTEST(svr_msgflood, hdr_ping_fin0)
+{
+    alarm(WATCHDOG_SECONDS);
+
+    vws_tcp_svr* s = vws_tcp_svr_new(2, 0, 0);
+    ASSERT_TRUE(s != NULL);
+    vws_svr_cnx svr_cnx;
+    vws_cnx* c = make_server_cnx(s, &svr_cnx);
+    capture_reset();
+    s->on_data_out = capture_data_out;
+
+    unsigned char bytes[] = { 0x09, 0x81, 0x00, 0x00, 0x00, 0x00, 0xAA };
+    ssize_t rc = ingress_bytes(c, bytes, sizeof(bytes));
+
+    ASSERT_EQUAL(-1, (int)rc);
+    ASSERT_TRUE((c->flags & CNX_CLOSING) != 0);
+    ASSERT_EQUAL(0, captured_count);
+
+    drain_and_free(c, s);
+    alarm(0);
+}
+
+CTEST(svr_msgflood, hdr_rsv1_text)
+{
+    alarm(WATCHDOG_SECONDS);
+
+    vws_tcp_svr* s = vws_tcp_svr_new(2, 0, 0);
+    ASSERT_TRUE(s != NULL);
+    vws_svr_cnx svr_cnx;
+    vws_cnx* c = make_server_cnx(s, &svr_cnx);
+    capture_reset();
+    s->on_data_out = capture_data_out;
+
+    unsigned char bytes[] = { 0xC1, 0x81, 0x00, 0x00, 0x00, 0x00, 0xAA };
+    ssize_t rc = ingress_bytes(c, bytes, sizeof(bytes));
+
+    ASSERT_EQUAL(-1, (int)rc);
+    ASSERT_TRUE((c->flags & CNX_CLOSING) != 0);
+
+    vws_msg* m = vws_msg_pop(c);
+    if (m != NULL)
+    {
+        printf("hdr_rsv1_text: opcode=%d size=%d\n", (int)m->opcode,
+               (int)m->data->size);
+        vws_msg_free(m);
+    }
+    ASSERT_TRUE(m == NULL);
+
+    drain_and_free(c, s);
+    alarm(0);
+}
+
+CTEST(svr_msgflood, hdr_unknown_op)
+{
+    alarm(WATCHDOG_SECONDS);
+
+    vws_tcp_svr* s = vws_tcp_svr_new(2, 0, 0);
+    ASSERT_TRUE(s != NULL);
+    vws_svr_cnx svr_cnx;
+    vws_cnx* c = make_server_cnx(s, &svr_cnx);
+    capture_reset();
+    s->on_data_out = capture_data_out;
+
+    unsigned char bytes[] = { 0x83, 0x80, 0x00, 0x00, 0x00, 0x00 };
+    ssize_t rc = ingress_bytes(c, bytes, sizeof(bytes));
+
+    ASSERT_EQUAL(-1, (int)rc);
+    ASSERT_TRUE((c->flags & CNX_CLOSING) != 0);
+
+    drain_and_free(c, s);
+    alarm(0);
+}
+
+CTEST(svr_msgflood, unmasked_text_accepted)
+{
+    alarm(WATCHDOG_SECONDS);
+
+    vws_tcp_svr* s = vws_tcp_svr_new(2, 0, 0);
+    ASSERT_TRUE(s != NULL);
+    vws_svr_cnx svr_cnx;
+    vws_cnx* c = make_server_cnx(s, &svr_cnx);
+    capture_reset();
+    s->on_data_out = capture_data_out;
+
+    // The server accepts unmasked client frames by design: internal links
+    // (broker-to-broker, client-to-vsa) send unmasked in server mode.
+    unsigned char bytes[] = { 0x81, 0x02, 'h', 'i' };
+    ssize_t rc = ingress_bytes(c, bytes, sizeof(bytes));
+
+    ASSERT_TRUE(rc > 0);
+
+    vws_msg* m = vws_msg_pop(c);
+    ASSERT_TRUE(m != NULL);
+    ASSERT_EQUAL(TEXT_FRAME, m->opcode);
+    ASSERT_DATA((const unsigned char*)"hi", 2, m->data->data, m->data->size);
+    vws_msg_free(m);
+
+    ASSERT_TRUE((c->flags & CNX_CLOSING) == 0);
+    ASSERT_EQUAL(0, captured_count);
+
+    drain_and_free(c, s);
+    alarm(0);
+}
+
 int main(int argc, const char* argv[])
 {
     return ctest_main(argc, argv);

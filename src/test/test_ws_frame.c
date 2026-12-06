@@ -669,6 +669,296 @@ CTEST(ws, frag_fragmented_then_new)
 }
 
 //------------------------------------------------------------------------------
+// frame header checks: reserved bits must be zero, the opcode must be a defined
+// one, and a control frame must have FIN set and a payload of at most 125
+// bytes. Otherwise the frame is malformed and the connection is failed with a
+// 1002 close.
+//------------------------------------------------------------------------------
+
+typedef struct
+{
+    const unsigned char* bytes;
+    size_t size;
+    fs_t expect;
+} hdr_case;
+
+CTEST(ws, deserialize_header_checks)
+{
+    static const unsigned char rsv1[]     = { 0xC2, 0x00 };
+    static const unsigned char rsv2[]     = { 0xA2, 0x00 };
+    static const unsigned char rsv3[]     = { 0x92, 0x00 };
+    static const unsigned char op3[]      = { 0x83, 0x00 };
+    static const unsigned char op7[]      = { 0x87, 0x00 };
+    static const unsigned char opB[]      = { 0x8B, 0x00 };
+    static const unsigned char opF[]      = { 0x8F, 0x00 };
+    static const unsigned char ping_f0[]  = { 0x09, 0x00 };
+    static const unsigned char close_f0[] = { 0x08, 0x00 };
+    static const unsigned char pong_f0[]  = { 0x0A, 0x00 };
+    static const unsigned char ping_ext[] = { 0x89, 0x7E, 0x00, 0x7E };
+
+    static const unsigned char cont[]     = { 0x80, 0x00 };
+    static const unsigned char text[]     = { 0x81, 0x00 };
+    static const unsigned char bin[]      = { 0x82, 0x00 };
+    static const unsigned char text_f0[]  = { 0x01, 0x00 };
+    static const unsigned char close_ok[] = { 0x88, 0x00 };
+    static const unsigned char ping_ok[]  = { 0x89, 0x00 };
+    static const unsigned char pong_ok[]  = { 0x8A, 0x00 };
+    static const unsigned char masked[]   = { 0x82, 0x81, 0x00, 0x00, 0x00,
+                                              0x00, 0x41 };
+
+    unsigned char ping125[2 + 125];
+    ping125[0] = 0x89;
+    ping125[1] = 0x7D;
+    memset(ping125 + 2, 'p', 125);
+
+    hdr_case cases[] = {
+        { rsv1,     sizeof(rsv1),     FRAME_ERROR },
+        { rsv2,     sizeof(rsv2),     FRAME_ERROR },
+        { rsv3,     sizeof(rsv3),     FRAME_ERROR },
+        { op3,      sizeof(op3),      FRAME_ERROR },
+        { op7,      sizeof(op7),      FRAME_ERROR },
+        { opB,      sizeof(opB),      FRAME_ERROR },
+        { opF,      sizeof(opF),      FRAME_ERROR },
+        { ping_f0,  sizeof(ping_f0),  FRAME_ERROR },
+        { close_f0, sizeof(close_f0), FRAME_ERROR },
+        { pong_f0,  sizeof(pong_f0),  FRAME_ERROR },
+        { ping_ext, sizeof(ping_ext), FRAME_ERROR },
+
+        { cont,     sizeof(cont),     FRAME_COMPLETE },
+        { text,     sizeof(text),     FRAME_COMPLETE },
+        { bin,      sizeof(bin),      FRAME_COMPLETE },
+        { text_f0,  sizeof(text_f0),  FRAME_COMPLETE },
+        { close_ok, sizeof(close_ok), FRAME_COMPLETE },
+        { ping_ok,  sizeof(ping_ok),  FRAME_COMPLETE },
+        { pong_ok,  sizeof(pong_ok),  FRAME_COMPLETE },
+        { ping125,  sizeof(ping125),  FRAME_COMPLETE },
+        { masked,   sizeof(masked),   FRAME_COMPLETE },
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        vws_frame g;
+        memset(&g, 0, sizeof(g));
+        size_t consumed = 0;
+
+        fs_t rc = vws_deserialize(cases[i].bytes, cases[i].size, &g, &consumed);
+
+        if (rc == FRAME_COMPLETE)
+        {
+            vws.free(g.data);
+        }
+
+        if (rc != cases[i].expect)
+        {
+            printf("deserialize_header_checks: case %d byte0=%02X rc=%d\n",
+                   (int)i, cases[i].bytes[0], (int)rc);
+        }
+
+        ASSERT_EQUAL((int)cases[i].expect, (int)rc);
+    }
+}
+
+// Write bytes to a fresh wire cnx and try to receive one message.
+static vws_cnx* wire_feed(int fds[2], const unsigned char* bytes, size_t size,
+                          vws_msg** m)
+{
+    vws_cnx* c = wire_cnx(fds);
+
+    if (c == NULL)
+    {
+        return NULL;
+    }
+
+    last_write_reset();
+
+    if (write(fds[1], bytes, size) != (ssize_t)size)
+    {
+        close(fds[1]);
+        vws_cnx_free(c);
+        return NULL;
+    }
+
+    *m = vws_msg_recv(c);
+
+    if (*m != NULL)
+    {
+        printf("wire_feed: message opcode=%d size=%d\n", (int)(*m)->opcode,
+               (int)(*m)->data->size);
+    }
+
+    return c;
+}
+
+static void wire_done(int fds[2], vws_cnx* c, vws_msg* m)
+{
+    if (m != NULL)
+    {
+        vws_msg_free(m);
+    }
+
+    last_write_reset();
+    close(fds[1]);
+    vws_cnx_free(c);
+}
+
+CTEST(ws, hdr_ping_oversize)
+{
+    unsigned char bytes[4 + 126];
+    bytes[0] = 0x89;
+    bytes[1] = 0x7E;
+    bytes[2] = 0x00;
+    bytes[3] = 0x7E;
+    memset(bytes + 4, 'p', 126);
+
+    int fds[2];
+    vws_msg* m = NULL;
+    vws_cnx* c = wire_feed(fds, bytes, sizeof(bytes), &m);
+    ASSERT_NOT_NULL(c);
+
+    ASSERT_NULL(m);
+    ASSERT_EQUAL(WS_CLOSE_PROTOCOL_ERROR, last_write_close_code());
+    ASSERT_TRUE(vws_is_flag(&c->flags, CNX_CLOSING));
+
+    wire_done(fds, c, m);
+}
+
+CTEST(ws, hdr_ping_fin0)
+{
+    unsigned char bytes[] = { 0x09, 0x01, 0xAA };
+
+    int fds[2];
+    vws_msg* m = NULL;
+    vws_cnx* c = wire_feed(fds, bytes, sizeof(bytes), &m);
+    ASSERT_NOT_NULL(c);
+
+    ASSERT_NULL(m);
+    ASSERT_EQUAL(WS_CLOSE_PROTOCOL_ERROR, last_write_close_code());
+    ASSERT_TRUE(vws_is_flag(&c->flags, CNX_CLOSING));
+
+    wire_done(fds, c, m);
+}
+
+CTEST(ws, hdr_close_oversize)
+{
+    unsigned char bytes[4 + 126];
+    bytes[0] = 0x88;
+    bytes[1] = 0x7E;
+    bytes[2] = 0x00;
+    bytes[3] = 0x7E;
+    bytes[4] = 0x03;
+    bytes[5] = 0xE8;
+    memset(bytes + 6, 'c', 124);
+
+    int fds[2];
+    vws_msg* m = NULL;
+    vws_cnx* c = wire_feed(fds, bytes, sizeof(bytes), &m);
+    ASSERT_NOT_NULL(c);
+
+    ASSERT_NULL(m);
+    ASSERT_EQUAL(WS_CLOSE_PROTOCOL_ERROR, last_write_close_code());
+    ASSERT_TRUE(vws_is_flag(&c->flags, CNX_CLOSING));
+
+    wire_done(fds, c, m);
+}
+
+CTEST(ws, hdr_rsv1_text)
+{
+    unsigned char bytes[] = { 0xC1, 0x01, 0xAA };
+
+    int fds[2];
+    vws_msg* m = NULL;
+    vws_cnx* c = wire_feed(fds, bytes, sizeof(bytes), &m);
+    ASSERT_NOT_NULL(c);
+
+    ASSERT_NULL(m);
+    ASSERT_EQUAL(WS_CLOSE_PROTOCOL_ERROR, last_write_close_code());
+    ASSERT_TRUE(vws_is_flag(&c->flags, CNX_CLOSING));
+
+    wire_done(fds, c, m);
+}
+
+CTEST(ws, hdr_rsv3_text)
+{
+    unsigned char bytes[] = { 0x91, 0x01, 0xAA };
+
+    int fds[2];
+    vws_msg* m = NULL;
+    vws_cnx* c = wire_feed(fds, bytes, sizeof(bytes), &m);
+    ASSERT_NOT_NULL(c);
+
+    ASSERT_NULL(m);
+    ASSERT_EQUAL(WS_CLOSE_PROTOCOL_ERROR, last_write_close_code());
+    ASSERT_TRUE(vws_is_flag(&c->flags, CNX_CLOSING));
+
+    wire_done(fds, c, m);
+}
+
+CTEST(ws, hdr_unknown_data_op)
+{
+    unsigned char bytes[] = { 0x83, 0x00 };
+
+    int fds[2];
+    vws_msg* m = NULL;
+    vws_cnx* c = wire_feed(fds, bytes, sizeof(bytes), &m);
+    ASSERT_NOT_NULL(c);
+
+    ASSERT_NULL(m);
+    ASSERT_EQUAL(WS_CLOSE_PROTOCOL_ERROR, last_write_close_code());
+    ASSERT_TRUE(vws_is_flag(&c->flags, CNX_CLOSING));
+
+    wire_done(fds, c, m);
+}
+
+CTEST(ws, hdr_unknown_ctl_op)
+{
+    unsigned char bytes[] = { 0x8B, 0x00 };
+
+    int fds[2];
+    vws_msg* m = NULL;
+    vws_cnx* c = wire_feed(fds, bytes, sizeof(bytes), &m);
+    ASSERT_NOT_NULL(c);
+
+    ASSERT_NULL(m);
+    ASSERT_EQUAL(WS_CLOSE_PROTOCOL_ERROR, last_write_close_code());
+    ASSERT_TRUE(vws_is_flag(&c->flags, CNX_CLOSING));
+
+    wire_done(fds, c, m);
+}
+
+CTEST(ws, hdr_ping_125_ok)
+{
+    unsigned char bytes[2 + 125];
+    bytes[0] = 0x89;
+    bytes[1] = 0x7D;
+    memset(bytes + 2, 'p', 125);
+
+    int fds[2];
+    vws_msg* m = NULL;
+    vws_cnx* c = wire_feed(fds, bytes, sizeof(bytes), &m);
+    ASSERT_NOT_NULL(c);
+
+    ASSERT_NULL(m);
+    ASSERT_EQUAL(-3, last_write_close_code());
+
+    // The PONG carries the whole 125-byte payload.
+    ASSERT_NOT_NULL(g_last_write);
+    vws_frame f;
+    memset(&f, 0, sizeof(f));
+    size_t consumed = 0;
+    ASSERT_EQUAL(FRAME_COMPLETE,
+                 vws_deserialize(g_last_write, g_last_write_size, &f, &consumed));
+    int opcode  = f.opcode;
+    int size    = (int)f.size;
+    vws.free(f.data);
+    ASSERT_EQUAL(PONG_FRAME, opcode);
+    ASSERT_EQUAL(125, size);
+
+    ASSERT_FALSE(vws_is_flag(&c->flags, CNX_CLOSING));
+
+    wire_done(fds, c, m);
+}
+
+//------------------------------------------------------------------------------
 // control-frame generators + handshake key helpers
 //------------------------------------------------------------------------------
 
