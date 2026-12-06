@@ -11,6 +11,7 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sys/resource.h>
 #endif
 
 #include "server.h"
@@ -37,6 +38,96 @@ uint64_t vws_now_ms(void)
     }
 
     return uv_hrtime() / 1000000;
+}
+
+// Limits. For every setting 0 (or less) means the
+// built-in default; no value switches a limit off.
+static uint64_t svr_limit_ms(int setting, int builtin)
+{
+    return (uint64_t)(setting > 0 ? setting : builtin);
+}
+
+// The connection limit in force. Before run start (and in inetd mode, which
+// never refuses its one connection) connections_limit is 0 and the setting or
+// its default stands.
+static size_t svr_connections_limit(vws_tcp_svr* server)
+{
+    if (server->connections_limit > 0)
+    {
+        return server->connections_limit;
+    }
+
+    return server->max_connections > 0 ? server->max_connections
+                                       : (size_t)VWS_MAX_CONNECTIONS;
+}
+
+// Run start: fix the connection limit in force. A limit above what the
+// process can open protects nothing, so it is lowered to the descriptor soft
+// limit minus a reserve for everything the limit does not count (the listen
+// socket, logs, database connections, files the handlers open).
+static void svr_connections_limit_init(vws_tcp_svr* server)
+{
+    size_t limit = server->max_connections > 0 ? server->max_connections
+                                               : (size_t)VWS_MAX_CONNECTIONS;
+
+#if defined(__linux__) || defined(__bsd__) || defined(__sunos__)
+    struct rlimit rl;
+
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY)
+    {
+        size_t fds     = (size_t)rl.rlim_cur;
+        size_t reserve = fds < 512 ? fds / 2 : (size_t)VWS_CONNECTIONS_FD_RESERVE;
+        size_t room    = fds - reserve;
+
+        if (room < 1)
+        {
+            room = 1;
+        }
+
+        if (room < limit)
+        {
+            vws.trace( VL_WARN,
+                       "connection limit (per server) lowered from %lu "
+                       "to %lu (descriptor limit %lu, reserve %lu)",
+                       (unsigned long)limit,
+                       (unsigned long)room,
+                       (unsigned long)fds,
+                       (unsigned long)reserve );
+
+            limit = room;
+        }
+    }
+#endif
+
+    server->connections_limit = limit;
+}
+
+static bool svr_connections_full(vws_tcp_svr* server)
+{
+    return (size_t)atomic_load(&server->connections)
+               >= svr_connections_limit(server);
+}
+
+// Count one connection refused at the limit, and write one line for the
+// refused connections at most every 10 s, which keeps the log short. Called
+// from both refusal sites (accept and adopt), so the line comes on every
+// server, plain TCP included, at the refusal itself. Loop thread only.
+static void svr_connections_refused(vws_tcp_svr* server)
+{
+    uint64_t now = vws_now_ms();
+
+    server->connections_refused++;
+
+    if ((now - server->connections_refused_log_ms) >= 10000)
+    {
+        vws.trace( VL_WARN,
+                   "%lu connections refused at the limit of %lu",
+                   (unsigned long)server->connections_refused,
+                   (unsigned long)svr_connections_limit(server) );
+
+        server->connections_refused        = 0;
+        server->connections_refused_log_ms = now;
+    }
 }
 
 //------------------------------------------------------------------------------
@@ -979,6 +1070,17 @@ void vws_tcp_svr_peer_timer(vws_tcp_svr* s)
     uv_timer_start(s->peer_timer, peer_timer_callback, 200, 200);
 }
 
+// A connection that will be timed has entered the table: make sure the tick
+// runs, whatever the peers and the heartbeat need. Loop thread.
+static void svr_limit_sweep_arm(vws_tcp_svr* server)
+{
+    if (server->on_limit_sweep != NULL)
+    {
+        server->limit_sweep_pending = true;
+        vws_tcp_svr_peer_timer(server);
+    }
+}
+
 //------------------------------------------------------------------------------
 // Threads
 //------------------------------------------------------------------------------
@@ -1145,6 +1247,16 @@ static void svr_close_fd(vws_sockfd_t fd)
 // and the fd is closed HERE wherever no handle owns it yet.
 static void svr_adopt_fd(vws_tcp_svr* server, vws_sockfd_t fd)
 {
+    // The connection limit. vws_tcp_svr_adopt() has tested it on
+    // the caller's thread; a few descriptors can pass between that test and
+    // this point, so test again here, where the count is exact.
+    if (svr_connections_full(server))
+    {
+        svr_connections_refused(server);
+        svr_close_fd(fd);
+        return;
+    }
+
     // Set socket to non-blocking mode for libuv (identical to the inetd path;
     // no reliance on accept4/flag inheritance from the acceptor).
     if (vws_socket_set_nonblocking(fd) == false)
@@ -1212,6 +1324,8 @@ static void svr_adopt_fd(vws_tcp_svr* server, vws_sockfd_t fd)
     // Call svr_on_connect() handler to complete initialization. The adopted
     // connection takes the NORMAL first-read upgrade path on its owning loop.
     server->on_connect(cnx);
+
+    svr_limit_sweep_arm(server);
 }
 
 void uv_thread(uv_async_t* handle)
@@ -1275,6 +1389,31 @@ void uv_thread(uv_async_t* handle)
                 // Close connections
                 vws_svr_cnx* cnx = (vws_svr_cnx*)ptr;
                 vws_tcp_svr_uv_close(server, (uv_handle_t*)cnx->handle);
+            }
+
+            vws_svr_data_free(data);
+        }
+        else if (vws_is_flag(&data->flags, VWS_SVR_STATE_HTTP_DONE))
+        {
+            // A worker's HTTP handler has returned; its replies were ahead of
+            // this block. Nothing is written. When no request is open and
+            // none is being read, the idle clock starts here.
+            uintptr_t ptr = address_pool_get(server->cpool, data->cid.key);
+
+            if (ptr != 0)
+            {
+                vws_svr_cnx* cnx = (vws_svr_cnx*)ptr;
+
+                if (cnx->upgraded == false && cnx->http_open > 0)
+                {
+                    cnx->http_open--;
+
+                    if ( cnx->http_open == 0 &&
+                         cnx->http_phase == VWS_HTTP_PHASE_NONE )
+                    {
+                        cnx->http_clock_ms = vws_now_ms();
+                    }
+                }
             }
 
             vws_svr_data_free(data);
@@ -1551,6 +1690,19 @@ void uv_thread(uv_async_t* handle)
         server->loop_cb(server);
     }
 
+    // Connections that have not upgraded are timed. This function
+    // runs on every wakeup, so the pass over the table is gated by time.
+    if (server->on_limit_sweep != NULL)
+    {
+        uint64_t now = vws_now_ms();
+
+        if (now >= server->limit_sweep_next_ms)
+        {
+            server->limit_sweep_pending = server->on_limit_sweep(server, now);
+            server->limit_sweep_next_ms = now + VWS_LIMIT_SWEEP_MS;
+        }
+    }
+
     // If not all peers are connected
     if (vws_tcp_svr_peers_online(server) == false)
     {
@@ -1563,6 +1715,12 @@ void uv_thread(uv_async_t* handle)
         // must keep running so the CONNECTED-peer sweep above can probe idle
         // peers (idle-PING) and time out silent ones (pong-deadline). Keep it
         // armed rather than stopping it.
+        vws_tcp_svr_peer_timer(server);
+    }
+    else if (server->limit_sweep_pending == true)
+    {
+        // A connection that has not upgraded is still being timed: the tick
+        // is what ends it.
         vws_tcp_svr_peer_timer(server);
     }
     else
@@ -1824,6 +1982,8 @@ void vws_tcp_svr_wakeup(vws_tcp_svr* s)
 
 int vws_tcp_svr_run(vws_tcp_svr* server, cstr host, int port)
 {
+    svr_connections_limit_init(server);
+
     if (vws.tracelevel >= VT_SERVICE)
     {
         vws.trace( VL_INFO,
@@ -1972,6 +2132,8 @@ int vws_tcp_svr_run(vws_tcp_svr* server, cstr host, int port)
 // two shutdown tails in step if either changes.
 int vws_tcp_svr_run_adopt(vws_tcp_svr* server)
 {
+    svr_connections_limit_init(server);
+
     if (vws.tracelevel >= VT_SERVICE)
     {
         vws.trace( VL_INFO,
@@ -2079,6 +2241,14 @@ bool vws_tcp_svr_adopt(vws_tcp_svr* server, vws_sockfd_t fd)
     // discard path closes the fd (svr_data_dispose) -- the descriptor cannot
     // leak through the window.
     if (server->state != VS_RUNNING)
+    {
+        return false;
+    }
+
+    // The connection limit: refused the same way, so the
+    // descriptor stays the caller's. The loop tests again when it takes the
+    // descriptor (svr_adopt_fd).
+    if (svr_connections_full(server))
     {
         return false;
     }
@@ -2304,6 +2474,10 @@ int vws_tcp_svr_inetd_run(vws_tcp_svr* server, vws_sockfd_t sockfd)
 
     // Call for callback to collect the client cid
     server->on_inetd_connect(cnx);
+
+    // The one connection is timed like any other until it upgrades; when a
+    // limit closes it the process ends.
+    svr_limit_sweep_arm(server);
 
     // C-SVR-3: mark the server RUNNING (mirror vws_tcp_svr_run) so the
     // close -> svr_on_close -> inetd_stop auto-stop (its is_running check) fires
@@ -2980,6 +3154,7 @@ vws_svr_cnx* svr_cnx_new(vws_tcp_svr* s, uv_stream_t* handle)
 
     // Add to address pool
     cnx->cid.key     = address_pool_set(s->cpool, (uintptr_t)cnx);
+    atomic_fetch_add(&s->connections, 1);
 
     // Mark connection as unauthorized
     vws_set_flag(&cnx->cid.flags, VWS_SVR_STATE_UNAUTH);
@@ -3046,6 +3221,7 @@ void svr_cnx_free(vws_svr_cnx* cnx)
 
         // Remove from pool
         address_pool_remove(cnx->server->cpool, cnx->cid.key);
+        atomic_fetch_sub(&cnx->server->connections, 1);
 
         vws.free(cnx);
     }
@@ -3178,6 +3354,18 @@ void svr_on_connect(uv_stream_t* socket, int status)
 
     if (uv_accept(socket, (uv_stream_t*)c) == 0)
     {
+        // The connection limit. The connection has to be taken
+        // off the listen queue to be refused: left there it would wait, and
+        // so would everyone behind it. Closed the way the arms below close
+        // (no cnx yet, the cid is invalid). The log line: see
+        // svr_connections_refused.
+        if (svr_connections_full(server))
+        {
+            svr_connections_refused(server);
+            vws_tcp_svr_uv_close(server, (uv_handle_t*)c);
+            return;
+        }
+
         // OS-level dead-peer detection on the accepted fd.
         vws_enable_keepalive(server, c);
 
@@ -3211,6 +3399,8 @@ void svr_on_connect(uv_stream_t* socket, int status)
     //> Call svr_on_connect() handler
 
     server->on_connect(cnx);
+
+    svr_limit_sweep_arm(server);
 
     if (server->inetd_mode == 1)
     {
@@ -3528,6 +3718,9 @@ int ws_svr_on_http_read(vws_svr_cnx* cnx)
             // Queue request. Loop thread: never wait for room [aacc293ad2].
             // If the queue is full the connection is paused with this request
             // stashed; the caller sees read_paused and stops parsing.
+            // Either way the request is open until its handler has returned
+            // (VWS_SVR_STATE_HTTP_DONE).
+            cnx->http_open++;
             svr_cnx_submit(cnx, block);
         }
         else
@@ -3884,6 +4077,15 @@ static void ws_svr_process_input(vws_svr_cnx* cnx)
 
             ucstr data  = c->base.buffer->data;
             size_t size = c->base.buffer->size;
+
+            // The first byte of a request after an earlier one starts its
+            // header clock. (The first request's runs from the accept.)
+            if (cnx->http_phase == VWS_HTTP_PHASE_NONE && size > 0)
+            {
+                cnx->http_phase    = VWS_HTTP_PHASE_HEADERS;
+                cnx->http_clock_ms = vws_now_ms();
+            }
+
             ssize_t n   = vws_http_msg_parse(cnx->http, (cstr)data, size);
 
             // Fatal parse error before the request completed. If the total-request
@@ -3974,6 +4176,12 @@ static void ws_svr_process_input(vws_svr_cnx* cnx)
                         {
                             // Allocate new message
                             cnx->http = vws_http_msg_new(HTTP_REQUEST);
+
+                            // Between requests. The idle clock counts from
+                            // here, or from the handler's return if that is
+                            // later; no clock runs while a request is open.
+                            cnx->http_phase    = VWS_HTTP_PHASE_NONE;
+                            cnx->http_clock_ms = vws_now_ms();
 
                             // The request queue was full and the connection
                             // is paused with that request stashed. Anything
@@ -4093,6 +4301,17 @@ static void ws_svr_process_input(vws_svr_cnx* cnx)
                 // reply unreachable (an oversized request line always spans read
                 // events).
                 vws_buffer_drain(c->base.buffer, n);
+
+                // Headers complete, body not: the body clock starts, once.
+                // It is a limit on the whole body, so later body bytes do not
+                // move it; and bytes of unfinished headers do not move the
+                // header clock.
+                if ( cnx->http->headers_complete == true &&
+                     cnx->http_phase == VWS_HTTP_PHASE_HEADERS )
+                {
+                    cnx->http_phase    = VWS_HTTP_PHASE_BODY;
+                    cnx->http_clock_ms = vws_now_ms();
+                }
 
                 return;
             }
@@ -4220,6 +4439,16 @@ void ws_svr_client_data_in(vws_svr_data* block, void* x)
         {
             // If processing function returns false, we close connection.
             vws_tcp_svr_close((vws_tcp_svr*)server, cid);
+        }
+        else
+        {
+            // Tell the loop the request is answered: an empty block behind
+            // every reply the handler queued. The loop counts on it to start
+            // the connection's idle clock.
+            vws_svr_data* done;
+            done = vws_svr_data_own((vws_tcp_svr*)server, cid, NULL, 0);
+            vws_set_flag(&done->flags, VWS_SVR_STATE_HTTP_DONE);
+            vws_tcp_svr_send(done);
         }
 
         // Since we take ownership of message to we must up clean up.
@@ -4352,9 +4581,94 @@ void ws_svr_client_msg_out(vws_svr* s, vws_cid_t c, vws_msg* m, void* x)
     vws_msg_free(m);
 }
 
+// One pass over the connections that have not upgraded, closing those over
+// a limit. Runs in uv_thread(), at most every VWS_LIMIT_SWEEP_MS.
+// Returns true while any such connection remains, which keeps the tick armed.
+//
+//   HEADERS: over http_header_timeout_ms since the phase began.
+//   BODY:    over http_body_timeout_ms since the headers were complete.
+//   NONE:    no request open and idle for over http_idle_timeout_ms. With a
+//            request open (a worker computing the reply) no clock runs.
+//
+// A connection whose reading we paused ourselves (the request queue is full)
+// is not judged: the wait is ours. Closes are made after the walk, never
+// inside it; what does not fit in one batch is closed on the next pass.
+static bool ws_svr_limit_sweep(vws_tcp_svr* server, uint64_t now)
+{
+    address_pool* pool = server->cpool;
+
+    uint64_t header_ms = svr_limit_ms( server->http_header_timeout_ms,
+                                       VWS_HTTP_HEADER_TIMEOUT_MS );
+    uint64_t idle_ms   = svr_limit_ms( server->http_idle_timeout_ms,
+                                       VWS_HTTP_IDLE_TIMEOUT_MS );
+    uint64_t body_ms   = svr_limit_ms( server->http_body_timeout_ms,
+                                       VWS_HTTP_BODY_TIMEOUT_MS );
+
+    uv_handle_t* expired[256];
+    size_t count = 0;
+    bool pending = false;
+
+    for (uint32_t i = 0; i < pool->capacity; i++)
+    {
+        uintptr_t ptr = pool->slots[i];
+
+        if (ptr == 0)
+        {
+            continue;
+        }
+
+        vws_svr_cnx* cnx = (vws_svr_cnx*)ptr;
+
+        if ( cnx->upgraded == true ||
+             cnx->data == NULL ||
+             uv_is_closing((uv_handle_t*)cnx->handle) != 0 )
+        {
+            continue;
+        }
+
+        pending = true;
+
+        if (cnx->read_paused == true)
+        {
+            continue;
+        }
+
+        uint64_t age = now > cnx->http_clock_ms ? now - cnx->http_clock_ms : 0;
+        bool over    = false;
+
+        if (cnx->http_phase == VWS_HTTP_PHASE_HEADERS)
+        {
+            over = age > header_ms;
+        }
+        else if (cnx->http_phase == VWS_HTTP_PHASE_BODY)
+        {
+            over = age > body_ms;
+        }
+        else if (cnx->http_open == 0)
+        {
+            over = age > idle_ms;
+        }
+
+        if (over == true && count < sizeof(expired) / sizeof(expired[0]))
+        {
+            expired[count++] = (uv_handle_t*)cnx->handle;
+        }
+    }
+
+    for (size_t i = 0; i < count; i++)
+    {
+        vws_tcp_svr_uv_close(server, expired[i]);
+    }
+
+    return pending;
+}
+
 void ws_svr_ctor(vws_svr* server, int nt, int bl, int qs)
 {
     tcp_svr_ctor((vws_tcp_svr*)server, nt, bl, qs);
+
+    // Connections that have not upgraded are timed
+    server->base.on_limit_sweep = ws_svr_limit_sweep;
 
     // Server base function overrides
     server->base.on_connect    = ws_svr_client_connect;
