@@ -44,4 +44,8 @@ set(CMAKE_BUILD_TYPE "Debug")
 find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED)
 
+# Register the add_test entries under src/test with CTest, so `ctest` in the
+# build directory runs the suite (in-source and out-of-source builds alike).
+enable_testing()
+
 add_subdirectory(src)

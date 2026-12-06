@@ -21,6 +21,34 @@ unset(CMAKE_REQUIRED_LINK_OPTIONS)
 CONFIGURE_FILE( ${CMAKE_CURRENT_SOURCE_DIR}/config.h.in
                 ${CMAKE_CURRENT_BINARY_DIR}/config.h )
 
+# valgrind suppressions for the *_leakcheck targets, by absolute path: the
+# file lives in the source tree only, and the targets run in the build
+# directory, so a cwd-relative name is not found out of source.
+set(VWS_VALGRIND_SUPPRESS ${CMAKE_CURRENT_SOURCE_DIR}/valgrind.suppress)
+
+# TLS fixtures. test_async, test_socket_ssl and the util server open
+# files/*.pem relative to their working directory, which is this binary
+# directory under ctest and the *_leakcheck targets. Copy them there in an
+# out-of-source build (configure_file re-copies when a source file changes);
+# in an in-source build they are already in place.
+if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_CURRENT_BINARY_DIR)
+  foreach(f cert.pem key.pem localhost-cert.pem localhost-key.pem)
+    configure_file(${CMAKE_CURRENT_SOURCE_DIR}/files/${f}
+                   ${CMAKE_CURRENT_BINARY_DIR}/files/${f} COPYONLY)
+  endforeach()
+endif()
+
+# Per-test time cap in seconds, applied to every add_test entry below (see
+# the end of this file). The longest test takes about 7 s serial.
+set(VWS_TEST_TIMEOUT 120 CACHE STRING "CTest per-test TIMEOUT (seconds)")
+
+# Tests that need an outside fixture (a live server on port 8181, or the
+# WF2_PORT_A/WF2_PORT_B slots) carry the label "live" and are DISABLED unless
+# this option is ON, so a plain `ctest` finishes on its own. They stay listed
+# ("Not Run (Disabled)"). With the fixture up: cmake -DVWS_TEST_LIVE=ON, then
+# ctest -L live.
+option(VWS_TEST_LIVE "Enable the ctest entries that need a live fixture" OFF)
+
 # Common code needed for tests
 SET(testlib_sources common.c)
 
@@ -74,7 +102,7 @@ foreach(x ${test_targets})
 
   add_custom_target(${x}_leakcheck
     COMMAND valgrind --leak-check=full --show-reachable=yes
-            --suppressions=valgrind.suppress ./${x} )
+            --suppressions=${VWS_VALGRIND_SUPPRESS} ./${x} )
   add_dependencies(${x} static_test_lib)
   add_dependencies(${x} static_lib)
 endforeach(x)
@@ -102,7 +130,7 @@ add_dependencies(test_async static_test_lib static_lib)
 
 add_custom_target(test_async_leakcheck
   COMMAND valgrind --leak-check=full --show-reachable=yes
-          --suppressions=valgrind.suppress ./test_async )
+          --suppressions=${VWS_VALGRIND_SUPPRESS} ./test_async )
 
 # Sync socket.c SSL coverage — reuses the shared SSL harness (no mongoose).
 add_executable(test_socket_ssl test_socket_ssl.c ssl_test_util.c)
@@ -119,16 +147,15 @@ add_dependencies(test_socket_ssl static_test_lib static_lib)
 
 add_custom_target(test_socket_ssl_leakcheck
   COMMAND valgrind --leak-check=full --show-reachable=yes
-          --suppressions=valgrind.suppress ./test_socket_ssl )
+          --suppressions=${VWS_VALGRIND_SUPPRESS} ./test_socket_ssl )
 
 # PERMANENT regression gate (ga-fix, we1): the SSL-SIGPIPE seam. Asserts every
 # raw SSL_read/SSL_write in socket.c + async.c lives ONLY inside the shared
 # ssl_read_nosigpipe / ssl_write_nosigpipe guards; FAILS THE BUILD if a future
 # edit re-adds a raw SSL op that bypasses the SIGPIPE guard. Comment/string
-# robust. This project has no enable_testing(), so add_test alone would be inert
-# -- the keeper is a build-time custom target (ALL) that the SSL test targets
-# depend on, so a regression fails `make`. add_test is also registered for
-# CTest-enabled CI.
+# robust. The keeper is a build-time custom target (ALL) that the SSL test
+# targets depend on, so a regression fails `make`; the same check is also an
+# add_test entry, run by `ctest`.
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_FOUND)
   add_custom_target(ssl_sigpipe_guard_check ALL
@@ -177,7 +204,7 @@ add_test(NAME test_url_overflow COMMAND test_url_overflow)
 
 add_custom_target(test_url_leakcheck
   COMMAND valgrind --leak-check=full --show-reachable=yes
-          --suppressions=valgrind.suppress ./test_url )
+          --suppressions=${VWS_VALGRIND_SUPPRESS} ./test_url )
 
 # http_message.c coverage (item-4 BATCH-1, module 2). test_http_message.c
 # #includes http_message.c (reaches the static callbacks + process_header/lcase
@@ -200,7 +227,7 @@ add_test(NAME test_http_message COMMAND test_http_message)
 
 add_custom_target(test_http_message_leakcheck
   COMMAND valgrind --leak-check=full --show-reachable=yes
-          --suppressions=valgrind.suppress ./test_http_message )
+          --suppressions=${VWS_VALGRIND_SUPPRESS} ./test_http_message )
 add_dependencies(test_http_message static_test_lib static_lib)
 
 # message.c coverage (item-4 BATCH-1, module 3). test_message.c #includes
@@ -266,7 +293,7 @@ add_test(NAME test_flags_atomic COMMAND test_flags_atomic)
 
 add_custom_target(test_message_leakcheck
   COMMAND valgrind --leak-check=full --show-reachable=yes
-          --suppressions=valgrind.suppress ./test_message )
+          --suppressions=${VWS_VALGRIND_SUPPRESS} ./test_message )
 add_dependencies(test_message static_test_lib static_lib)
 
 # websocket.c NON-SSL coverage (item-4 BATCH-1, module 4). test_ws_frame.c
@@ -291,7 +318,7 @@ add_test(NAME test_ws_frame COMMAND test_ws_frame)
 
 add_custom_target(test_ws_frame_leakcheck
   COMMAND valgrind --leak-check=full --show-reachable=yes
-          --suppressions=valgrind.suppress ./test_ws_frame )
+          --suppressions=${VWS_VALGRIND_SUPPRESS} ./test_ws_frame )
 add_dependencies(test_ws_frame static_test_lib static_lib)
 
 # rpc.c coverage (item-4 BATCH-1, module 5). test_rpc_cov.c #includes rpc.c
@@ -359,7 +386,7 @@ add_test(NAME test_kvs_dupset COMMAND test_kvs_dupset)
 
 add_custom_target(test_rpc_cov_leakcheck
   COMMAND valgrind --leak-check=full --show-reachable=yes
-          --suppressions=valgrind.suppress ./test_rpc_cov )
+          --suppressions=${VWS_VALGRIND_SUPPRESS} ./test_rpc_cov )
 add_dependencies(test_rpc_cov static_test_lib static_lib)
 
 # server.c coverage (item-4 module 6) -- needs libuv (BUILD_SERVER).
@@ -377,7 +404,7 @@ if(BUILD_SERVER)
   add_test(NAME test_svr_sp1 COMMAND test_svr_sp1)
   add_custom_target(test_svr_sp1_leakcheck
     COMMAND valgrind --leak-check=full --show-reachable=yes
-            --suppressions=valgrind.suppress ./test_svr_sp1 )
+            --suppressions=${VWS_VALGRIND_SUPPRESS} ./test_svr_sp1 )
   add_dependencies(test_svr_sp1 static_test_lib static_lib)
 
   # SP2: peering (mock-peer lifecycle). #include-server.c isolation; WS server.
@@ -434,7 +461,7 @@ if(BUILD_SERVER)
   # -- this target is the candidate EVIDENCE, not a zero-leak gate.
   add_custom_target(test_svr_sp5_leakcheck
     COMMAND valgrind --leak-check=full --show-reachable=yes
-            --suppressions=valgrind.suppress ./test_svr_sp5 )
+            --suppressions=${VWS_VALGRIND_SUPPRESS} ./test_svr_sp5 )
   add_dependencies(test_svr_sp5 static_test_lib static_lib)
 
   # SP6: teardown-safety regression (FIX-NOW #1 double uv_close + #3 accept-fail
@@ -450,7 +477,7 @@ if(BUILD_SERVER)
   add_test(NAME test_svr_sp6 COMMAND test_svr_sp6)
   add_custom_target(test_svr_sp6_leakcheck
     COMMAND valgrind --leak-check=full --show-reachable=yes
-            --suppressions=valgrind.suppress ./test_svr_sp6 )
+            --suppressions=${VWS_VALGRIND_SUPPRESS} ./test_svr_sp6 )
   add_dependencies(test_svr_sp6 static_test_lib static_lib)
 
   # shutdown must drain the requests queue before destroy. RED
@@ -466,7 +493,7 @@ if(BUILD_SERVER)
   add_test(NAME test_svr_reqleak COMMAND test_svr_reqleak)
   add_custom_target(test_svr_reqleak_leakcheck
     COMMAND valgrind --leak-check=full --show-reachable=yes
-            --suppressions=valgrind.suppress ./test_svr_reqleak )
+            --suppressions=${VWS_VALGRIND_SUPPRESS} ./test_svr_reqleak )
   add_dependencies(test_svr_reqleak static_test_lib static_lib)
 
   # A request block that never reaches a worker (server stop) must release the
@@ -482,8 +509,7 @@ if(BUILD_SERVER)
   # stops with an error) on any lost block. Before the fix: 14 loss records;
   # the two control cells lose nothing either way. The *_leakcheck targets
   # elsewhere in this file print a report and cannot fail; this one can.
-  # The same command is registered with add_test for a CTest-enabled build
-  # (this project has no enable_testing(), so add_test alone is inert).
+  # The same command is registered with add_test, so `ctest` runs it too.
   # Without valgrind there is no memcheck target and the add_test entry is
   # DISABLED ("Not Run"), never a pass; configure prints a warning.
   add_executable(test_svr_stoprelease test_svr_stoprelease.c)
@@ -570,7 +596,7 @@ if(BUILD_SERVER)
     static_test_lib static_lib ${OS_LIBS} -lm)
   add_custom_target(test_svr_peeruaf_leakcheck
     COMMAND valgrind --leak-check=full --show-reachable=yes --error-exitcode=99
-            --suppressions=valgrind.suppress ./test_svr_peeruaf_vg )
+            --suppressions=${VWS_VALGRIND_SUPPRESS} ./test_svr_peeruaf_vg )
   add_dependencies(test_svr_peeruaf_vg static_test_lib static_lib)
 
   # adoption error arms must uv_close, not bare-free, a registered
@@ -589,7 +615,7 @@ if(BUILD_SERVER)
   add_test(NAME test_svr_uafopen COMMAND test_svr_uafopen)
   add_custom_target(test_svr_uafopen_leakcheck
     COMMAND valgrind --leak-check=full --show-reachable=yes
-            --suppressions=valgrind.suppress ./test_svr_uafopen )
+            --suppressions=${VWS_VALGRIND_SUPPRESS} ./test_svr_uafopen )
   add_dependencies(test_svr_uafopen static_test_lib static_lib)
 
   # the bind/listen fail arm must uv_close the registered listen
@@ -606,7 +632,7 @@ if(BUILD_SERVER)
   add_test(NAME test_svr_cileak COMMAND test_svr_cileak)
   add_custom_target(test_svr_cileak_leakcheck
     COMMAND valgrind --leak-check=full --show-reachable=yes
-            --suppressions=valgrind.suppress ./test_svr_cileak )
+            --suppressions=${VWS_VALGRIND_SUPPRESS} ./test_svr_cileak )
   add_dependencies(test_svr_cileak static_test_lib static_lib)
 
   # bind/listen failure must expose VS_FAILED, not leave the ctor
@@ -700,7 +726,7 @@ if(BUILD_SERVER)
   # "possibly lost" like every watchdog cell in this suite -- not gated.)
   add_custom_target(test_svr_adopt_leakcheck
     COMMAND valgrind --leak-check=full --show-reachable=yes --track-fds=yes
-            --suppressions=valgrind.suppress ./test_svr_adopt )
+            --suppressions=${VWS_VALGRIND_SUPPRESS} ./test_svr_adopt )
   add_dependencies(test_svr_adopt static_test_lib static_lib)
 
   # Pipelined second HTTP request buffered in the SAME read event must be
@@ -730,3 +756,26 @@ foreach(x ${test_utils})
 
   add_test(NAME ${x} COMMAND ${x})
 endforeach(x)
+
+# client and server are hand-run mongoose utilities, not self-checking tests:
+# server is an echo server on ws://localhost:8181 that runs until stopped;
+# client talks to it.
+# Listed under the label "util", always DISABLED; run them by hand from this
+# binary directory (./server &, then ./client).
+set_tests_properties(client server PROPERTIES LABELS util DISABLED TRUE)
+
+# Live-fixture tests (see VWS_TEST_LIVE above): test_example and
+# test_websocket need a server on ws://localhost:8181; test_svr_peerclose
+# needs WF2_PORT_A and WF2_PORT_B set.
+set(live_tests test_example test_websocket)
+if(BUILD_SERVER)
+  list(APPEND live_tests test_svr_peerclose)
+endif()
+set_tests_properties(${live_tests} PROPERTIES LABELS live)
+if(NOT VWS_TEST_LIVE)
+  set_tests_properties(${live_tests} PROPERTIES DISABLED TRUE)
+endif()
+
+# Every test in this directory gets the per-test cap.
+get_property(all_tests DIRECTORY PROPERTY TESTS)
+set_tests_properties(${all_tests} PROPERTIES TIMEOUT ${VWS_TEST_TIMEOUT})
