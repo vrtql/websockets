@@ -2599,6 +2599,7 @@ vws_tcp_svr* tcp_svr_ctor(vws_tcp_svr* svr, int nt, int backlog, int queue_size)
     svr->keepalive_user_timeout_ms = 20000;
     svr->request_reassembly_cap    = (size_t)VWS_MAX_MESSAGE_SIZE;
     svr->max_message_size          = (size_t)VWS_MAX_MESSAGE_SIZE;
+    svr->max_message_frames        = (size_t)VWS_MAX_MESSAGE_FRAMES;
     svr->ping_interval_ms          = 10000;
     svr->pong_deadline_ms          = 20000;
     svr->peer_unrecoverable_ms     = 60000;
@@ -3652,12 +3653,17 @@ void ws_svr_process_frame(vws_cnx* c, vws_frame* f)
                 reassembly_cap = c->max_message_size;
             }
             // Frame-count bound (twin of websocket.c process_frame): a
-            // non-final frame that would be the VWS_MAX_MESSAGE_FRAMES-th
-            // non-final frame of the message (the arriving frame is counted)
+            // non-final frame that would bring the message's non-final frame
+            // count (the arriving frame counted) to the connection's
+            // max_message_frames (0 = the default VWS_MAX_MESSAGE_FRAMES; the
+            // value is inherited from server->max_message_frames on accept)
             // gets the same 1009 close, whatever the payload sizes, including
             // zero-length frames.
+            size_t frames_cap = (c->max_message_frames == 0)
+                                    ? (size_t)VWS_MAX_MESSAGE_FRAMES
+                                    : c->max_message_frames;
             bool too_many_frames =
-                (f->fin == 0) && (c->msg_frames + 1 >= VWS_MAX_MESSAGE_FRAMES);
+                (f->fin == 0) && (c->msg_frames + 1 >= frames_cap);
             if (too_many_frames || c->msg_bytes > reassembly_cap)
             {
                 vws_buffer* buffer = svr_reply_close(WS_CLOSE_TOO_BIG);
@@ -3771,6 +3777,9 @@ void ws_svr_client_connect(vws_svr_cnx* c)
     // max_message_size from vrtql.conf; default VWS_MAX_MESSAGE_SIZE =
     // behavior-preserving).
     cnx->max_message_size = c->server->max_message_size;
+
+    // Inherit the server-level per-message frame limit the same way.
+    cnx->max_message_frames = c->server->max_message_frames;
 
     cnx->data    = (void*)c;   // Link cnx -> c
     c->data      = (void*)cnx; // Link c -> cnx

@@ -757,6 +757,12 @@ typedef struct vws_tcp_svr
      * restart. NULL (the plain TCP server): nothing is buffered, reading
      * simply restarts. */
     vws_tcp_svr_read_resume on_read_resume;
+
+    /**< Server-level default per-connection limit on the number of frames in
+     * one message (see vws_cnx.max_message_frames for the meaning of the
+     * values). New connections inherit this into cnx->max_message_frames on
+     * accept. Default VWS_MAX_MESSAGE_FRAMES. */
+    size_t max_message_frames;
 } vws_tcp_svr;
 
 /**

@@ -223,6 +223,9 @@ vws_cnx* vws_cnx_ctor(vws_cnx* c)
     // the broker from app.conf). msg_bytes is 0 from the memset above.
     c->max_message_size = VWS_MAX_MESSAGE_SIZE;
 
+    // Default the per-message frame limit (settable post-construction).
+    c->max_message_frames = VWS_MAX_MESSAGE_FRAMES;
+
     // Heartbeat liveness: ping_outstanding/ping_sent_ts are 0 from the memset.
     // Seed last_active to now so a fresh connection is not immediately idle.
     c->last_active = vws_now_ms();
@@ -1128,14 +1131,17 @@ void process_frame(vws_cnx* c, vws_frame* f)
             // the queued frame bytes; if this message's aggregate exceeds the
             // cap, send a 1009 (Message Too Big) close, flag the connection
             // closing, and drop the frame instead of queuing without limit.
-            // The same 1009 close applies to a non-final frame that would be
-            // the VWS_MAX_MESSAGE_FRAMES-th non-final frame of the message
-            // (the arriving frame is counted); this bounds the frame count of
-            // one message whatever the payload sizes, including zero-length
-            // frames.
+            // The same 1009 close applies to a non-final frame that would
+            // bring the message's non-final frame count (the arriving frame
+            // counted) to the connection's max_message_frames (0 = the default
+            // VWS_MAX_MESSAGE_FRAMES); this bounds the frame count of one
+            // message whatever the payload sizes, including zero-length frames.
             c->msg_bytes += f->size;
+            size_t frames_cap = (c->max_message_frames == 0)
+                                    ? (size_t)VWS_MAX_MESSAGE_FRAMES
+                                    : c->max_message_frames;
             bool too_many_frames =
-                (f->fin == 0) && (c->msg_frames + 1 >= VWS_MAX_MESSAGE_FRAMES);
+                (f->fin == 0) && (c->msg_frames + 1 >= frames_cap);
             if (too_many_frames || c->msg_bytes > c->max_message_size)
             {
                 vws_set_flag(&c->flags, CNX_CLOSING);

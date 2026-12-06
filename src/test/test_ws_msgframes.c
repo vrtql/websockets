@@ -5,9 +5,10 @@
 // A byte cap (max_message_size) does not bound a flood of zero-length
 // non-final frames: each one adds a queued frame and no bytes. The bound is a
 // per-message count of queued non-final frames. The non-final frame that would
-// be the VWS_MAX_MESSAGE_FRAMES-th (1024) of the message is not queued: the
-// peer is sent a 1009 close and the connection is flagged closing. So frames
-// 1..1023 are queued and frame 1024 is refused.
+// bring the count to the connection's max_message_frames (default
+// VWS_MAX_MESSAGE_FRAMES, 1024) is not queued: the peer is sent a 1009 close
+// and the connection is flagged closing. So with the default, frames 1..1023
+// are queued and frame 1024 is refused.
 //
 // Cells (both paths):
 //   red_*       1100 zero-length fin=0 frames: one 1009 at frame 1024, 1023
@@ -19,11 +20,19 @@
 //   boundary_*  1023 fin=0 frames then fin=1: delivered, no close (the last
 //               allowed shape).
 //   reset_*     two boundary messages on the same cnx: both delivered.
+//   limit1_*    max_message_frames 1: the first non-final frame gets the 1009;
+//               five one-frame messages are delivered.
+//   raised_*    max_message_frames 4096: 1280 non-final frames + fin=1
+//               delivered; the 4096th non-final frame gets the 1009.
+//   zero_default_*  max_message_frames 0 = the default: 1009 at frame 1024.
+//   server_inherits  (server) ws_svr_client_connect copies the server's
+//               max_message_frames into the new connection.
 //
-// The cells use only behaviour (queue length, close frame, flags) so the same
-// file builds and runs on a tree without the bound (RED). The msg_frames field
-// is asserted only where VWS_MAX_MESSAGE_FRAMES is defined (tree with the
-// bound).
+// The first ten cells assert only behaviour (queue length, close frame,
+// flags). The file as a whole needs the max_message_frames fields (cells from
+// limit1_* on), so it no longer builds on a tree without the bound; the RED
+// evidence for the first ten cells comes from an earlier run of those cells
+// alone against the tree before the change.
 //
 // Server path: #includes server.c (ws_svr_process_frame is static there), as
 // test_svr_msgflood.c does; the 1009 reply is captured at the on_data_out seam.
@@ -553,6 +562,312 @@ CTEST(ws_msgframes, reset_client)
     drain_queue(c);
     close(fds[1]);
     vws_cnx_free(c);
+
+    alarm(0);
+}
+
+//------------------------------------------------------------------------------
+// Cells 7-10: the limit is the connection's max_message_frames (default
+// VWS_MAX_MESSAGE_FRAMES; 0 means the default; servers pass theirs to each
+// accepted connection). These cells need the max_message_frames fields.
+//------------------------------------------------------------------------------
+
+// Assert the server captured exactly one block: an unmasked CLOSE 1009.
+static int captured_is_1009(void)
+{
+    const unsigned char exp[] = { 0x88, 0x02, 0x03, 0xF1 };
+    return captured_count == 1 && captured_size == sizeof(exp)
+           && memcmp(captured_data, exp, sizeof(exp)) == 0;
+}
+
+// Assert the client wrote exactly one frame: a CLOSE 1009.
+static int client_sent_1009(int fd)
+{
+    unsigned char buf[256];
+    size_t got = client_sent(fd, buf, sizeof(buf));
+    if (got == 0)
+    {
+        return 0;
+    }
+    vws_frame f;
+    memset(&f, 0, sizeof(f));
+    size_t consumed = 0;
+    if (vws_deserialize(buf, got, &f, &consumed) != FRAME_COMPLETE)
+    {
+        vws.free(f.data);
+        return 0;
+    }
+    int code = -1;
+    if (f.opcode == CLOSE_FRAME && f.size >= 2)
+    {
+        code = (int)(int16_t)ntohs(*(uint16_t*)f.data);
+    }
+    vws.free(f.data);
+    return consumed == got && code == WS_CLOSE_TOO_BIG;
+}
+
+// Limit 1: the first non-final frame gets the 1009; unfragmented messages
+// are delivered.
+CTEST(ws_msgframes, limit1_server)
+{
+    alarm(WATCHDOG_SECONDS);
+
+    vws_tcp_svr* s = vws_tcp_svr_new(2, 0, 0);
+    ASSERT_TRUE(s != NULL);
+    vws_svr_cnx svr_cnx;
+    vws_cnx* c = make_server_cnx(s, &svr_cnx);
+    capture_reset();
+    s->on_data_out = capture_data_out;
+
+    c->max_message_frames = 1;
+    ASSERT_EQUAL(1, feed_nonfinal(c, 1));
+    ASSERT_TRUE(vws_is_flag(&c->flags, CNX_CLOSING));
+    ASSERT_TRUE(captured_is_1009());
+    ASSERT_EQUAL(0, (int)sc_queue_size(&c->queue));
+    ASSERT_EQUAL(0, (int)c->msg_frames);
+    drain_queue(c);
+    vws_cnx_free(c);
+    capture_reset();
+
+    // Fresh cnx, limit 1: five one-frame messages are delivered.
+    c = make_server_cnx(s, &svr_cnx);
+    c->max_message_frames = 1;
+    for (int i = 0; i < 5; i++)
+    {
+        feed(c, (const unsigned char*)"m", 1, TEXT_FRAME, 1);
+    }
+    ASSERT_FALSE(vws_is_flag(&c->flags, CNX_CLOSING));
+    ASSERT_EQUAL(0, captured_count);
+    int pops = 0;
+    while (pop_one(c, 1))
+    {
+        pops++;
+    }
+    ASSERT_EQUAL(5, pops);
+
+    drain_queue(c);
+    vws_cnx_free(c);
+    vws_tcp_svr_free(s);
+    capture_reset();
+
+    alarm(0);
+}
+
+CTEST(ws_msgframes, limit1_client)
+{
+    alarm(WATCHDOG_SECONDS);
+
+    int fds[2];
+    vws_cnx* c = make_client_cnx(fds);
+    ASSERT_TRUE(c != NULL);
+
+    c->max_message_frames = 1;
+    ASSERT_EQUAL(1, feed_nonfinal(c, 1));
+    ASSERT_TRUE(vws_is_flag(&c->flags, CNX_CLOSING));
+    ASSERT_TRUE(client_sent_1009(fds[1]));
+    ASSERT_EQUAL(0, (int)sc_queue_size(&c->queue));
+    ASSERT_EQUAL(0, (int)c->msg_frames);
+    drain_queue(c);
+    close(fds[1]);
+    vws_cnx_free(c);
+
+    c = make_client_cnx(fds);
+    ASSERT_TRUE(c != NULL);
+    c->max_message_frames = 1;
+    for (int i = 0; i < 5; i++)
+    {
+        feed(c, (const unsigned char*)"m", 1, TEXT_FRAME, 1);
+    }
+    unsigned char buf[64];
+    ASSERT_EQUAL(0, (int)client_sent(fds[1], buf, sizeof(buf)));
+    ASSERT_FALSE(vws_is_flag(&c->flags, CNX_CLOSING));
+    int pops = 0;
+    while (pop_one(c, 1))
+    {
+        pops++;
+    }
+    ASSERT_EQUAL(5, pops);
+
+    drain_queue(c);
+    close(fds[1]);
+    vws_cnx_free(c);
+
+    alarm(0);
+}
+
+// Raised limit 4096: 1280 non-final frames + fin=1 delivered (above the
+// default, so the field is what is compared); 4095 queued and the 4096th
+// non-final frame gets the 1009.
+CTEST(ws_msgframes, raised_server)
+{
+    alarm(WATCHDOG_SECONDS);
+
+    vws_tcp_svr* s = vws_tcp_svr_new(2, 0, 0);
+    ASSERT_TRUE(s != NULL);
+    vws_svr_cnx svr_cnx;
+    vws_cnx* c = make_server_cnx(s, &svr_cnx);
+    capture_reset();
+    s->on_data_out = capture_data_out;
+
+    c->max_message_frames = 4096;
+    ASSERT_EQUAL(0, feed_nonfinal(c, 1280));
+    feed(c, (const unsigned char*)"Z", 1, CONTINUATION_FRAME, 1);
+    ASSERT_FALSE(vws_is_flag(&c->flags, CNX_CLOSING));
+    ASSERT_EQUAL(0, captured_count);
+    ASSERT_EQUAL(0, (int)c->msg_frames);
+    ASSERT_TRUE(pop_one(c, 1));
+    drain_queue(c);
+    vws_cnx_free(c);
+
+    c = make_server_cnx(s, &svr_cnx);
+    c->max_message_frames = 4096;
+    ASSERT_EQUAL(4096, feed_nonfinal(c, 5000));
+    ASSERT_EQUAL(4095, (int)sc_queue_size(&c->queue));
+    ASSERT_TRUE(captured_is_1009());
+
+    drain_queue(c);
+    vws_cnx_free(c);
+    vws_tcp_svr_free(s);
+    capture_reset();
+
+    alarm(0);
+}
+
+CTEST(ws_msgframes, raised_client)
+{
+    alarm(WATCHDOG_SECONDS);
+
+    int fds[2];
+    vws_cnx* c = make_client_cnx(fds);
+    ASSERT_TRUE(c != NULL);
+
+    c->max_message_frames = 4096;
+    ASSERT_EQUAL(0, feed_nonfinal(c, 1280));
+    feed(c, (const unsigned char*)"Z", 1, CONTINUATION_FRAME, 1);
+    unsigned char buf[64];
+    ASSERT_EQUAL(0, (int)client_sent(fds[1], buf, sizeof(buf)));
+    ASSERT_FALSE(vws_is_flag(&c->flags, CNX_CLOSING));
+    ASSERT_EQUAL(0, (int)c->msg_frames);
+    ASSERT_TRUE(pop_one(c, 1));
+    drain_queue(c);
+    close(fds[1]);
+    vws_cnx_free(c);
+
+    c = make_client_cnx(fds);
+    ASSERT_TRUE(c != NULL);
+    c->max_message_frames = 4096;
+    ASSERT_EQUAL(4096, feed_nonfinal(c, 5000));
+    ASSERT_EQUAL(4095, (int)sc_queue_size(&c->queue));
+    ASSERT_TRUE(client_sent_1009(fds[1]));
+
+    drain_queue(c);
+    close(fds[1]);
+    vws_cnx_free(c);
+
+    alarm(0);
+}
+
+// Zero means the default: the flood closes at frame 1024 with 1023 queued.
+CTEST(ws_msgframes, zero_default_server)
+{
+    alarm(WATCHDOG_SECONDS);
+
+    vws_tcp_svr* s = vws_tcp_svr_new(2, 0, 0);
+    ASSERT_TRUE(s != NULL);
+    vws_svr_cnx svr_cnx;
+    vws_cnx* c = make_server_cnx(s, &svr_cnx);
+    capture_reset();
+    s->on_data_out = capture_data_out;
+
+    c->max_message_frames = 0;
+    ASSERT_EQUAL(MF_REFUSED_AT, feed_nonfinal(c, MF_FLOOD));
+    ASSERT_EQUAL(MF_QUEUED, (int)sc_queue_size(&c->queue));
+    ASSERT_TRUE(captured_is_1009());
+
+    drain_queue(c);
+    vws_cnx_free(c);
+    vws_tcp_svr_free(s);
+    capture_reset();
+
+    alarm(0);
+}
+
+CTEST(ws_msgframes, zero_default_client)
+{
+    alarm(WATCHDOG_SECONDS);
+
+    int fds[2];
+    vws_cnx* c = make_client_cnx(fds);
+    ASSERT_TRUE(c != NULL);
+
+    c->max_message_frames = 0;
+    ASSERT_EQUAL(MF_REFUSED_AT, feed_nonfinal(c, MF_FLOOD));
+    ASSERT_EQUAL(MF_QUEUED, (int)sc_queue_size(&c->queue));
+    ASSERT_TRUE(client_sent_1009(fds[1]));
+
+    drain_queue(c);
+    close(fds[1]);
+    vws_cnx_free(c);
+
+    alarm(0);
+}
+
+// Server inheritance through the accept handler: ws_svr_client_connect gives
+// the new connection the server's max_message_frames.
+CTEST(ws_msgframes, server_inherits)
+{
+    alarm(WATCHDOG_SECONDS);
+
+    vws_tcp_svr* s = vws_tcp_svr_new(2, 0, 0);
+    ASSERT_TRUE(s != NULL);
+    ASSERT_EQUAL((int)VWS_MAX_MESSAGE_FRAMES, (int)s->max_message_frames);
+    capture_reset();
+    s->on_data_out = capture_data_out;
+
+    vws_svr_cnx svr_cnx;
+    memset(&svr_cnx, 0, sizeof(svr_cnx));
+    memset(&fake_handle, 0, sizeof(fake_handle));
+    svr_cnx.server = s;
+    svr_cnx.handle = (uv_stream_t*)&fake_handle;
+    vws_cid_clear(&svr_cnx.cid);
+
+    // Default inherited.
+    ws_svr_client_connect(&svr_cnx);
+    vws_cnx* c = (vws_cnx*)svr_cnx.data;
+    ASSERT_TRUE(c != NULL);
+    ASSERT_EQUAL((int)VWS_MAX_MESSAGE_FRAMES, (int)c->max_message_frames);
+    ASSERT_TRUE(c->process == ws_svr_process_frame);
+    vws_cnx_free(c);
+    svr_cnx.data = NULL;
+
+    // Server limit 1 inherited: a fragmented message gets the 1009.
+    s->max_message_frames = 1;
+    ws_svr_client_connect(&svr_cnx);
+    c = (vws_cnx*)svr_cnx.data;
+    ASSERT_TRUE(c != NULL);
+    ASSERT_EQUAL(1, (int)c->max_message_frames);
+    ASSERT_EQUAL(1, feed_nonfinal(c, 1));
+    ASSERT_TRUE(vws_is_flag(&c->flags, CNX_CLOSING));
+    ASSERT_TRUE(captured_is_1009());
+    drain_queue(c);
+    vws_cnx_free(c);
+    svr_cnx.data = NULL;
+    capture_reset();
+
+    // Second connection, same server: an unfragmented message is delivered.
+    ws_svr_client_connect(&svr_cnx);
+    c = (vws_cnx*)svr_cnx.data;
+    ASSERT_TRUE(c != NULL);
+    ASSERT_EQUAL(1, (int)c->max_message_frames);
+    feed(c, (const unsigned char*)"m", 1, TEXT_FRAME, 1);
+    ASSERT_FALSE(vws_is_flag(&c->flags, CNX_CLOSING));
+    ASSERT_EQUAL(0, captured_count);
+    ASSERT_TRUE(pop_one(c, 1));
+
+    drain_queue(c);
+    vws_cnx_free(c);
+    vws_tcp_svr_free(s);
+    capture_reset();
 
     alarm(0);
 }

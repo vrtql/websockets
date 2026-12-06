@@ -28,12 +28,10 @@ extern "C" {
 // from app.conf).
 #define VWS_MAX_MESSAGE_SIZE (64u * 1024u * 1024u)  // 64 MiB
 
-// Maximum number of non-final (fin=0) frames in one in-progress message,
-// counting the arriving frame. Counted per frame, independent of payload size,
-// so zero-length and tiny fragments are bounded as well as large ones. The
-// non-final frame that would reach this count is not queued and the peer is
-// sent a 1009 (Message Too Big) close. Compile-time value used inside libvws:
-// change it by defining VWS_MAX_MESSAGE_FRAMES when building vws.
+// Default limit on the number of frames in one fragmented message (see
+// vws_cnx.max_message_frames, which holds the limit for each connection and
+// can be changed at run time). Counted per frame, independent of payload size,
+// so zero-length and tiny fragments are bounded as well as large ones.
 #ifndef VWS_MAX_MESSAGE_FRAMES
 #define VWS_MAX_MESSAGE_FRAMES 1024u
 #endif
@@ -426,10 +424,18 @@ typedef struct vws_cnx
     bool msg_open;
 
     /**< Number of non-final (fin=0) frames queued for the in-progress
-         message; reset when the message completes (fin=1). A non-final frame
-         that would bring the count to VWS_MAX_MESSAGE_FRAMES is not queued:
-         the peer is sent a 1009 close and the connection is closed. */
+         message; reset when the message completes (fin=1). */
     size_t msg_frames;
+
+    /**< Maximum number of frames in one message, the final frame included,
+         so a message may have at most max_message_frames - 1 non-final
+         frames. A non-final frame that would bring msg_frames to this value is
+         not queued: the peer is sent a 1009 (Message Too Big) close and the
+         connection is closed. 1 = no fragmented messages: the first non-final
+         frame is refused, unfragmented messages are delivered. 0 = the default,
+         VWS_MAX_MESSAGE_FRAMES (never unlimited). Default
+         VWS_MAX_MESSAGE_FRAMES; settable at run time, like max_message_size. */
+    size_t max_message_frames;
 
 } vws_cnx;
 
