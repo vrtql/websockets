@@ -66,6 +66,7 @@
 #include <sys/time.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <stdarg.h>
 
 #include "../server.c"
 
@@ -2499,6 +2500,1106 @@ CTEST(c18g, g3_frame_error_closes_at_once)
 }
 
 #endif // LOOPNOWAIT_BASE_CONTROL
+
+//------------------------------------------------------------------------------
+// Heartbeat sweep on a PEER link whose reads are paused by request-queue
+// backpressure.
+//
+// Topology: the server under test (one worker, QUEUE_CAP 4, gated handler)
+// owns one outbound peer. The peer's connect function dials a loopback
+// listener of this test and hands the accepted end to the "B end" thread, a
+// raw socket that plays the other side of the link. The adopted peer fd is
+// treated as already upgraded, so there is no HTTP handshake. A loop callback
+// samples the peer's cnx on every uv_thread() pass (after the sweep and the
+// resume). PINGs are counted where B reads them, never by changes of
+// ping_sent_ts. All times are vws_now_ms() values.
+//
+//   hb_c1a  batch first, link paused, B answers every PING: no PING is sent
+//           to the paused link, no close, 8 of 8 delivered.
+//   hb_c1b  a PING is outstanding before the pause and its PONG sits behind
+//           the batch: no close, the PING clock is held while paused, the
+//           PONG is read after the resume.
+//   hb_c2   as hb_c1b but B never answers: not closed while paused; closed
+//           one deadline after the held clock.
+//   hb_c3   dialer paused with one stashed frame (its requests queue filled
+//           by a client): no PING while paused, no close, frame delivered.
+//   hb_k1   control: never paused, B answers: not closed, PONGs = PINGs.
+//   hb_k2   control: paused for less than the deadline: not closed, 8 of 8.
+//   hb_k3   control: never paused, B silent: closed one deadline after the
+//           PING.
+//
+// Each cell tears down first, prints its event log and a PROBE line, and
+// then asserts, so a red run still shows the numbers.
+//------------------------------------------------------------------------------
+
+#define HB_PING_MS     200
+#define HB_PONG_MS     400
+#define HB_TICK_MS     200    // the peer tick (fixed repeat timer)
+#define HB_HOLD_MS     2000   // gate held, from the batch write
+#define HB_AFTER_MS    1500   // watched after the gate opens
+#define HB_K2_OPEN_MS  500    // K2: gate opened before the deadline
+#define HB_PINGS_MAX   64
+#define HB_NMSG        8
+
+// B end modes
+#define HB_B_ANSWER        0  // answer every PING at once
+#define HB_B_BATCH_PONG    1  // first PING: batch, 50 ms, then its PONG
+#define HB_B_BATCH_SILENT  2  // first PING: batch only; never answer
+#define HB_B_SILENT        3  // never answer, no batch
+
+static vws_peer*        hb_peer   = NULL;
+static int              hb_lfd    = -1;
+static int              hb_port   = 0;
+static atomic_int       hb_dials  = 0;
+static atomic_int       hb_bfd    = -1;   // current B end fd
+static atomic_int       hb_bgen   = 0;    // bumped per new B end
+static atomic_int       hb_bstop  = 0;
+static atomic_int       hb_bmode  = HB_B_ANSWER;
+static uint64_t         hb_start  = 0;    // cell start
+static _Atomic uint64_t hb_t0     = 0;    // batch write
+static _Atomic uint64_t hb_gate   = 0;    // gate opened
+
+// B end (B thread writes; read after join, except the atomics)
+static int        hb_b_pings = 0;
+static uint64_t   hb_b_ping_at[HB_PINGS_MAX];
+static int        hb_b_pongs = 0;
+static atomic_int hb_b_eof   = 0;
+static atomic_int hb_b_close = 0;
+static int        hb_b_conns = 0;
+static int        hb_b_other = 0;
+
+// Sampler (loop thread writes; read after the server is stopped)
+static int        hb_s_prev_state  = 0;
+static atomic_int hb_s_connects    = 0;
+static int        hb_s_closes      = 0;
+static uintptr_t  hb_s_cnx         = 0;
+static uintptr_t  hb_s_first_cnx   = 0;
+static uint64_t   hb_s_last_ts     = 0;   // TS_last while CONNECTED
+static bool       hb_s_last_out    = false;
+static int        hb_s_last_paused = 0;
+static uint64_t   hb_s_pause_first = 0;   // first pass that saw read_paused
+static uint64_t   hb_s_lp          = 0;   // T_lp: last pass that saw it
+static int        hb_s_po_passes   = 0;   // passes: paused and outstanding
+static int        hb_s_po_values   = 0;   // distinct ping_sent_ts in those
+static uint64_t   hb_s_po_prev     = 0;
+static int        hb_s_pings       = 0;
+static int        hb_s_pongs       = 0;
+static int        hb_s_pong_after_gate = 0;
+static uint64_t   hb_s_close_at    = 0;   // first close
+static int        hb_s_close_paused = -1; // read_paused at the sample before
+static uint64_t   hb_s_close_ts    = 0;   // TS_last at the first close
+static uint64_t   hb_s_close_lp    = 0;   // T_lp at the first close
+static int        hb_s_close_seen  = -1;  // messages delivered at the close
+static int        hb_s_end_state   = 0;
+
+static char            hb_log[16384];
+static size_t          hb_log_len = 0;
+static pthread_mutex_t hb_log_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int64_t hb_rel(uint64_t t)
+{
+    return (t == 0) ? -1 : (int64_t)(t - hb_start);
+}
+
+static void hb_evt(const char* fmt, ...)
+{
+    pthread_mutex_lock(&hb_log_lock);
+
+    if (hb_log_len < sizeof(hb_log) - 200)
+    {
+        va_list ap;
+        va_start(ap, fmt);
+        int n = vsnprintf(hb_log + hb_log_len, sizeof(hb_log) - hb_log_len,
+                          fmt, ap);
+        va_end(ap);
+
+        if (n > 0)
+        {
+            hb_log_len += (size_t)n;
+        }
+    }
+
+    pthread_mutex_unlock(&hb_log_lock);
+}
+
+static void hb_reset(void)
+{
+    hb_peer = NULL; hb_lfd = -1; hb_port = 0;
+    atomic_store(&hb_dials, 0);  atomic_store(&hb_bfd, -1);
+    atomic_store(&hb_bgen, 0);   atomic_store(&hb_bstop, 0);
+    atomic_store(&hb_bmode, HB_B_ANSWER);
+    hb_start = vws_now_ms();
+    hb_t0    = 0;
+    hb_gate  = 0;
+
+    hb_b_pings = hb_b_pongs = hb_b_conns = hb_b_other = 0;
+    memset(hb_b_ping_at, 0, sizeof(hb_b_ping_at));
+    atomic_store(&hb_b_eof, 0); atomic_store(&hb_b_close, 0);
+
+    hb_s_prev_state = 0; atomic_store(&hb_s_connects, 0); hb_s_closes = 0;
+    hb_s_cnx = hb_s_first_cnx = 0;
+    hb_s_last_ts = 0; hb_s_last_out = false; hb_s_last_paused = 0;
+    hb_s_pause_first = hb_s_lp = 0;
+    hb_s_po_passes = hb_s_po_values = 0; hb_s_po_prev = 0;
+    hb_s_pings = hb_s_pongs = hb_s_pong_after_gate = 0;
+    hb_s_close_at = 0; hb_s_close_paused = -1;
+    hb_s_close_ts = hb_s_close_lp = 0; hb_s_close_seen = -1;
+    hb_s_end_state = 0;
+
+    hb_log_len = 0;
+    hb_log[0]  = '\0';
+}
+
+// The peer's connect function (worker thread): dial the listener, accept the
+// matching end (svr_resolve's probe connection is accepted first and closed),
+// hand the accepted end to the B thread, return the dialed end.
+static vws_sockfd_t hb_connect(struct vws_peer* p, void* x)
+{
+    (void)p; (void)x;
+    atomic_fetch_add(&hb_dials, 1);
+
+    int cfd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family      = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port        = htons((uint16_t)hb_port);
+
+    if (connect(cfd, (struct sockaddr*)&a, sizeof(a)) != 0)
+    {
+        close(cfd);
+        return VWS_INVALID_SOCKET;
+    }
+
+    struct sockaddr_in me;
+    socklen_t ml = sizeof(me);
+    getsockname(cfd, (struct sockaddr*)&me, &ml);
+
+    for (int tries = 0; tries < 16; tries++)
+    {
+        struct sockaddr_in them;
+        socklen_t tl = sizeof(them);
+        int afd = accept(hb_lfd, (struct sockaddr*)&them, &tl);
+
+        if (afd < 0)
+        {
+            break;
+        }
+
+        if (them.sin_port == me.sin_port)
+        {
+            atomic_store(&hb_bfd, afd);
+            atomic_fetch_add(&hb_bgen, 1);
+            return cfd;
+        }
+
+        close(afd);   // svr_resolve's probe connection
+    }
+
+    close(cfd);
+    return VWS_INVALID_SOCKET;
+}
+
+static void hb_job_add_peer(vws_tcp_svr* tcp)
+{
+    hb_peer = vws_tcp_svr_peer_add(tcp, "127.0.0.1", hb_port, hb_connect, NULL);
+}
+
+// Loop callback: the harness job runner, then the sampler.
+static void hb_loop_cb(void* data)
+{
+    run_job_on_loop(data);
+
+    vws_tcp_svr* tcp = (vws_tcp_svr*)data;
+
+    if ((vws_svr*)tcp != g_live || hb_peer == NULL)
+    {
+        return;
+    }
+
+    uint64_t now = vws_now_ms();
+    int st       = (int)hb_peer->state;
+
+    if (st == VWS_PEER_CONNECTED && hb_peer->info.cnx != NULL)
+    {
+        vws_svr_cnx* sc = hb_peer->info.cnx;
+        vws_cnx* c      = (vws_cnx*)sc->data;
+
+        if (hb_s_prev_state != VWS_PEER_CONNECTED)
+        {
+            int n = atomic_fetch_add(&hb_s_connects, 1) + 1;
+            hb_s_cnx = (uintptr_t)c;
+
+            if (n == 1)
+            {
+                hb_s_first_cnx = (uintptr_t)c;
+            }
+
+            hb_s_last_ts  = (c != NULL) ? c->ping_sent_ts : 0;
+            hb_s_last_out = (c != NULL) && c->ping_outstanding;
+            hb_evt("EVT %6lld connected #%d\n", (long long)hb_rel(now), n);
+        }
+
+        if (c != NULL && (uintptr_t)c == hb_s_cnx)
+        {
+            bool paused = sc->read_paused;
+
+            if (c->ping_sent_ts != hb_s_last_ts && c->ping_sent_ts != 0)
+            {
+                if (paused && hb_s_last_out && c->ping_outstanding)
+                {
+                    // Same PING, its stamp moved while paused.
+                    hb_evt("EVT %6lld ping stamp moved while paused\n",
+                           (long long)hb_rel(now));
+                }
+                else
+                {
+                    if (hb_s_last_out)
+                    {
+                        // A new PING goes out only with none outstanding, so
+                        // a PONG was read in between.
+                        hb_s_pongs++;
+                    }
+
+                    hb_s_pings++;
+                    hb_evt("EVT %6lld server ping #%d sent (paused=%d)\n",
+                           (long long)hb_rel(now), hb_s_pings, paused ? 1 : 0);
+                }
+            }
+
+            if (hb_s_last_out && c->ping_outstanding == false)
+            {
+                hb_s_pongs++;
+
+                if ( (uintptr_t)c == hb_s_first_cnx &&
+                     hb_gate != 0 && now >= hb_gate )
+                {
+                    hb_s_pong_after_gate++;
+                }
+
+                hb_evt("EVT %6lld server read pong #%d\n",
+                       (long long)hb_rel(now), hb_s_pongs);
+            }
+
+            if (paused && c->ping_outstanding)
+            {
+                hb_s_po_passes++;
+
+                if (hb_s_po_values == 0 || c->ping_sent_ts != hb_s_po_prev)
+                {
+                    hb_s_po_values++;
+                    hb_s_po_prev = c->ping_sent_ts;
+                }
+            }
+
+            if (paused)
+            {
+                if (hb_s_pause_first == 0)
+                {
+                    hb_s_pause_first = now;
+                }
+
+                hb_s_lp = now;
+            }
+
+            if (paused != (hb_s_last_paused == 1))
+            {
+                hb_evt("EVT %6lld read_paused=%d\n", (long long)hb_rel(now),
+                       paused ? 1 : 0);
+            }
+
+            hb_s_last_ts     = c->ping_sent_ts;
+            hb_s_last_out    = c->ping_outstanding;
+            hb_s_last_paused = paused ? 1 : 0;
+        }
+    }
+    else if (hb_s_prev_state == VWS_PEER_CONNECTED)
+    {
+        // The sweep (or an EOF) took the peer out of CONNECTED in this pass.
+        hb_s_closes++;
+
+        if (hb_s_close_at == 0)
+        {
+            hb_s_close_at     = now;
+            hb_s_close_paused = hb_s_last_paused;
+            hb_s_close_ts     = hb_s_last_ts;
+            hb_s_close_lp     = hb_s_lp;
+            hb_s_close_seen   = seen_count();
+        }
+
+        hb_evt("EVT %6lld peer left CONNECTED -> state=%d (outstanding=%d, "
+               "ping age=%lld ms, paused before=%d)\n",
+               (long long)hb_rel(now), st, hb_s_last_out ? 1 : 0,
+               (long long)(hb_s_last_ts ? (int64_t)(now - hb_s_last_ts) : -1),
+               hb_s_last_paused);
+
+        hb_s_last_paused = 0;
+    }
+
+    hb_s_prev_state = st;
+    hb_s_end_state  = st;
+}
+
+// The batch: HB_NMSG masked BINARY messages m0.. in ONE write, optionally
+// followed by a masked PONG in the same write.
+static void hb_write_batch(int fd, int nmsg, bool pong)
+{
+    vws_buffer* out = vws_buffer_new();
+
+    for (int i = 0; i < nmsg; i++)
+    {
+        char text[8];
+        snprintf(text, sizeof(text), "m%d", i);
+        append_frame(out, text);
+    }
+
+    if (pong)
+    {
+        vws_frame* f  = vws_frame_new(NULL, 0, PONG_FRAME);
+        vws_buffer* b = vws_serialize(f);
+        vws_buffer_append(out, b->data, b->size);
+        vws_buffer_free(b);
+    }
+
+    hb_t0 = vws_now_ms();
+    hb_evt("EVT %6lld B end: wrote %d messages%s in one write\n",
+           (long long)hb_rel(hb_t0), nmsg, pong ? " + PONG" : "");
+
+    ssize_t n = write(fd, out->data, out->size);
+    (void)n;
+    vws_buffer_free(out);
+}
+
+static void hb_send_pong(int fd)
+{
+    vws_frame* f  = vws_frame_new(NULL, 0, PONG_FRAME);
+    vws_buffer* b = vws_serialize(f);
+    ssize_t n     = write(fd, b->data, b->size);
+    (void)n;
+    vws_buffer_free(b);
+}
+
+// The B end: plays the other side on the raw socket.
+static void* hb_b_thread(void* x)
+{
+    (void)x;
+    int gen = 0, fd = -1;
+    unsigned char buf[8192];
+    size_t have = 0;
+
+    while (atomic_load(&hb_bstop) == 0)
+    {
+        if (atomic_load(&hb_bgen) != gen)
+        {
+            gen  = atomic_load(&hb_bgen);
+            fd   = atomic_load(&hb_bfd);
+            have = 0;
+            hb_b_conns++;
+            hb_evt("EVT %6lld B end: connection #%d\n",
+                   (long long)hb_rel(vws_now_ms()), hb_b_conns);
+        }
+
+        if (fd < 0)
+        {
+            vws_msleep(2);
+            continue;
+        }
+
+        struct pollfd pfd = { fd, POLLIN, 0 };
+
+        if (poll(&pfd, 1, 20) <= 0)
+        {
+            continue;
+        }
+
+        ssize_t r = read(fd, buf + have, sizeof(buf) - have);
+
+        if (r <= 0)
+        {
+            atomic_fetch_add(&hb_b_eof, 1);
+            hb_evt("EVT %6lld B end: read %zd (%s) on connection #%d\n",
+                   (long long)hb_rel(vws_now_ms()), r,
+                   r == 0 ? "EOF" : strerror(errno), hb_b_conns);
+            close(fd);
+            fd = -1;
+            continue;
+        }
+
+        have += (size_t)r;
+
+        // Parse whole frames from the server
+        size_t off = 0;
+
+        while (have - off >= 2)
+        {
+            unsigned char b0 = buf[off], b1 = buf[off + 1];
+            int op     = b0 & 0x0f;
+            int masked = (b1 & 0x80) ? 1 : 0;
+            uint64_t len = b1 & 0x7f;
+            size_t hdr   = 2;
+
+            if (len == 126)
+            {
+                if (have - off < 4) { break; }
+                len = ((uint64_t)buf[off + 2] << 8) | buf[off + 3];
+                hdr = 4;
+            }
+            else if (len == 127)
+            {
+                if (have - off < 10) { break; }
+                len = 0;
+                for (int i = 0; i < 8; i++) { len = (len << 8) | buf[off + 2 + i]; }
+                hdr = 10;
+            }
+
+            size_t mlen = masked ? 4 : 0;
+
+            if (have - off < hdr + mlen + len)
+            {
+                break;
+            }
+
+            if (op == 0x9)
+            {
+                uint64_t now = vws_now_ms();
+                int mode     = atomic_load(&hb_bmode);
+
+                if (hb_b_pings < HB_PINGS_MAX)
+                {
+                    hb_b_ping_at[hb_b_pings] = now;
+                }
+
+                hb_b_pings++;
+                hb_evt("EVT %6lld B end: PING #%d read\n",
+                       (long long)hb_rel(now), hb_b_pings);
+
+                if ( hb_b_pings == 1 &&
+                     (mode == HB_B_BATCH_PONG || mode == HB_B_BATCH_SILENT) )
+                {
+                    hb_write_batch(fd, HB_NMSG, false);
+
+                    if (mode == HB_B_BATCH_PONG)
+                    {
+                        // Second write, after the server has paused on
+                        // the batch: the PONG arrives while it is paused.
+                        vws_msleep(50);
+                        hb_send_pong(fd);
+                        hb_b_pongs++;
+                    }
+                }
+                else if (mode == HB_B_ANSWER || mode == HB_B_BATCH_PONG)
+                {
+                    hb_send_pong(fd);
+                    hb_b_pongs++;
+                }
+            }
+            else if (op == 0x8)
+            {
+                atomic_fetch_add(&hb_b_close, 1);
+                hb_evt("EVT %6lld B end: CLOSE read\n",
+                       (long long)hb_rel(vws_now_ms()));
+            }
+            else
+            {
+                hb_b_other++;
+            }
+
+            off += hdr + mlen + len;
+        }
+
+        memmove(buf, buf + off, have - off);
+        have -= off;
+    }
+
+    if (fd >= 0)
+    {
+        close(fd);
+    }
+
+    return NULL;
+}
+
+// PINGs B read with lo <= time <= hi
+static int hb_b_pings_in(uint64_t lo, uint64_t hi)
+{
+    int n   = 0;
+    int max = (hb_b_pings < HB_PINGS_MAX) ? hb_b_pings : HB_PINGS_MAX;
+
+    for (int i = 0; i < max; i++)
+    {
+        if (hb_b_ping_at[i] >= lo && hb_b_ping_at[i] <= hi)
+        {
+            n++;
+        }
+    }
+
+    return n;
+}
+
+static void hb_seen_list(char* out, size_t cap)
+{
+    size_t o = 0;
+    out[0]   = '\0';
+
+    pthread_mutex_lock(&g_seen_lock);
+
+    for (int i = 0; i < g_seen_count && o < cap - 8; i++)
+    {
+        o += (size_t)snprintf(out + o, cap - o, "%s%s", i ? "," : "",
+                              g_seen[i]);
+    }
+
+    pthread_mutex_unlock(&g_seen_lock);
+}
+
+static int hb_seen_index(const char* text)
+{
+    int at = -1;
+
+    pthread_mutex_lock(&g_seen_lock);
+
+    for (int i = 0; i < g_seen_count; i++)
+    {
+        if (strcmp(g_seen[i], text) == 0)
+        {
+            at = i;
+            break;
+        }
+    }
+
+    pthread_mutex_unlock(&g_seen_lock);
+
+    return at;
+}
+
+static void hb_write_frame(int fd, const char* text)
+{
+    vws_buffer* out = vws_buffer_new();
+    append_frame(out, text);
+    ssize_t n = write(fd, out->data, out->size);
+    (void)n;
+    vws_buffer_free(out);
+}
+
+// What a cell run leaves for its asserts
+typedef struct
+{
+    bool     up;           // the peer came up with a B end
+    bool     batch;        // the batch was written
+    int      dials;
+    int      eof;          // B saw EOF or a reset before teardown
+    int      bclose;       // B read a CLOSE before teardown
+    int      seen_end;
+    char     seen[512];
+    int      req_size;     // C3: requests queue size before "peered"
+    int      peered_at_hold;
+    int      peered_end;
+    int64_t  p2_write;
+    int64_t  p2_seen;
+} hb_result;
+
+static vws_svr* hb_setup(uv_thread_t* tid, pthread_t* bt, int bmode,
+                         bool gate_open, hb_result* r)
+{
+    watchdog_arm();
+    seen_reset();
+    hb_reset();
+    memset(r, 0, sizeof(*r));
+    r->peered_at_hold = -1;
+    r->peered_end     = -1;
+    r->p2_write       = -1;
+    r->p2_seen        = -1;
+    atomic_store(&hb_bmode, bmode);
+
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family      = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port        = 0;
+
+    if ( bind(lfd, (struct sockaddr*)&a, sizeof(a)) != 0 ||
+         listen(lfd, 16) != 0 )
+    {
+        close(lfd);
+        return NULL;
+    }
+
+    socklen_t al = sizeof(a);
+    getsockname(lfd, (struct sockaddr*)&a, &al);
+    hb_lfd  = lfd;
+    hb_port = ntohs(a.sin_port);
+
+    if (pthread_create(bt, NULL, hb_b_thread, NULL) != 0)
+    {
+        close(lfd);
+        return NULL;
+    }
+
+    vws_svr* s            = server_start(tid);
+    vws_tcp_svr* tcp      = (vws_tcp_svr*)s;
+    tcp->loop_cb          = hb_loop_cb;
+    tcp->ping_interval_ms = HB_PING_MS;
+    tcp->pong_deadline_ms = HB_PONG_MS;
+    s->on_msg_in          = gated_msg_in;
+
+    if (gate_open)
+    {
+        atomic_store(&g_gate_open, 1);
+    }
+
+    if ( server_run(s, tid) == true &&
+         on_loop(tcp, hb_job_add_peer, BOUND_MS) == true )
+    {
+        for (int w = 0; w < 5000; w += 10)
+        {
+            if ( atomic_load(&hb_s_connects) >= 1 &&
+                 atomic_load(&hb_bfd) >= 0 )
+            {
+                r->up = true;
+                break;
+            }
+
+            vws_msleep(10);
+        }
+    }
+
+    return s;
+}
+
+static void hb_open_gate(void)
+{
+    atomic_store(&g_gate_open, 1);
+    hb_gate = vws_now_ms();
+    hb_evt("EVT %6lld gate opened\n", (long long)hb_rel(hb_gate));
+}
+
+static void hb_until(uint64_t t)
+{
+    while (vws_now_ms() < t)
+    {
+        vws_msleep(5);
+    }
+}
+
+static void hb_teardown(vws_svr* s, uv_thread_t* tid, pthread_t* bt,
+                        hb_result* r)
+{
+    hb_seen_list(r->seen, sizeof(r->seen));
+    r->seen_end   = seen_count();
+    r->dials      = atomic_load(&hb_dials);
+    r->eof        = atomic_load(&hb_b_eof);
+    r->bclose     = atomic_load(&hb_b_close);
+    r->peered_end = hb_seen_index("peered");
+
+    atomic_store(&g_gate_open, 1);
+    server_stop(s, tid);
+    atomic_store(&hb_bstop, 1);
+    pthread_join(*bt, NULL);
+    close(hb_lfd);
+}
+
+static void hb_probe(const char* cell, const hb_result* r)
+{
+    uint64_t gate = hb_gate;
+    uint64_t t0   = hb_t0;
+
+    printf("\n%s", hb_log);
+    printf("PROBE %s ping=%d pong=%d hold=%d up=%d batch=%d t0=%lld gate=%lld "
+           "b_pings=%d b_pings_t0_gate=%d b_pings_to_gate=%d "
+           "b_pings_pause_gate=%d b_pongs=%d first_b_ping=%lld "
+           "s_pings=%d s_pongs=%d pause_first=%lld t_lp=%lld "
+           "po_passes=%d po_values=%d pong_after_gate=%d "
+           "closes=%d close_at=%lld close_paused=%d close_ts=%lld "
+           "close_lp=%lld close_age=%lld close_seen=%d "
+           "b_eof=%d b_close=%d dials=%d connects=%d b_conns=%d b_other=%d "
+           "req_size=%d peered_at_hold=%d peered_end=%d p2_write=%lld "
+           "p2_seen=%lld seen_end=%d seen=[%s] end_state=%d\n",
+           cell, HB_PING_MS, HB_PONG_MS, HB_HOLD_MS, r->up ? 1 : 0,
+           r->batch ? 1 : 0, (long long)hb_rel(t0), (long long)hb_rel(gate),
+           hb_b_pings,
+           (t0 && gate) ? hb_b_pings_in(t0, gate) : -1,
+           gate ? hb_b_pings_in(0, gate) : -1,
+           (hb_s_pause_first && gate) ? hb_b_pings_in(hb_s_pause_first + 1, gate) : -1,
+           hb_b_pongs, (long long)hb_rel(hb_b_pings ? hb_b_ping_at[0] : 0),
+           hb_s_pings, hb_s_pongs, (long long)hb_rel(hb_s_pause_first),
+           (long long)hb_rel(hb_s_lp), hb_s_po_passes, hb_s_po_values,
+           hb_s_pong_after_gate, hb_s_closes, (long long)hb_rel(hb_s_close_at),
+           hb_s_close_paused, (long long)hb_rel(hb_s_close_ts),
+           (long long)hb_rel(hb_s_close_lp),
+           (long long)(hb_s_close_at ? (int64_t)(hb_s_close_at - hb_s_close_ts) : -1),
+           hb_s_close_seen, r->eof, r->bclose, r->dials,
+           atomic_load(&hb_s_connects), hb_b_conns, hb_b_other, r->req_size,
+           r->peered_at_hold, r->peered_end, (long long)r->p2_write,
+           (long long)r->p2_seen, r->seen_end, r->seen, hb_s_end_state);
+    fflush(stdout);
+}
+
+static const char* HB_ALL8 = "m0,m1,m2,m3,m4,m5,m6,m7";
+
+//------------------------------------------------------------------------------
+// C1a: pause first, B answers every PING
+//------------------------------------------------------------------------------
+
+CTEST(hb_c1a, pause_first_no_ping_no_close)
+{
+    uv_thread_t tid;
+    pthread_t bt;
+    hb_result r;
+    vws_svr* s = hb_setup(&tid, &bt, HB_B_ANSWER, false, &r);
+    ASSERT_NOT_NULL(s);
+
+    if (r.up)
+    {
+        vws_msleep(50);
+        hb_write_batch(atomic_load(&hb_bfd), HB_NMSG, false);
+        r.batch = true;
+        hb_until(hb_t0 + HB_HOLD_MS);
+        hb_open_gate();
+        hb_until(hb_gate + HB_AFTER_MS);
+    }
+
+    hb_teardown(s, &tid, &bt, &r);
+    hb_probe("C1a", &r);
+    alarm(0);
+
+    ASSERT_TRUE(r.up);
+
+    // 1: no PING read by B between the batch write and the gate
+    ASSERT_EQUAL(0, hb_b_pings_in(hb_t0, hb_gate));
+
+    // 2: no close, one dial, connected throughout, no EOF or reset at B
+    ASSERT_EQUAL(0, hb_s_closes);
+    ASSERT_EQUAL(1, r.dials);
+    ASSERT_EQUAL(1, atomic_load(&hb_s_connects));
+    ASSERT_EQUAL(0, r.eof);
+    ASSERT_EQUAL(0, r.bclose);
+
+    // 3: all delivered after the gate
+    ASSERT_STR(HB_ALL8, r.seen);
+}
+
+//------------------------------------------------------------------------------
+// C1b: PING outstanding before the pause, its PONG behind the batch
+//------------------------------------------------------------------------------
+
+CTEST(hb_c1b, ping_before_pause_pong_behind_batch)
+{
+    uv_thread_t tid;
+    pthread_t bt;
+    hb_result r;
+    vws_svr* s = hb_setup(&tid, &bt, HB_B_BATCH_PONG, false, &r);
+    ASSERT_NOT_NULL(s);
+
+    if (r.up)
+    {
+        for (int w = 0; w < BOUND_MS && hb_t0 == 0; w += 2)
+        {
+            vws_msleep(2);
+        }
+
+        r.batch = (hb_t0 != 0);
+
+        if (r.batch)
+        {
+            hb_until(hb_t0 + HB_HOLD_MS);
+            hb_open_gate();
+            hb_until(hb_gate + HB_AFTER_MS);
+        }
+    }
+
+    hb_teardown(s, &tid, &bt, &r);
+    hb_probe("C1b", &r);
+    alarm(0);
+
+    ASSERT_TRUE(r.up);
+    ASSERT_TRUE(r.batch);
+
+    // 1: no close, one dial, connected throughout, no EOF or reset at B
+    ASSERT_EQUAL(0, hb_s_closes);
+    ASSERT_EQUAL(1, r.dials);
+    ASSERT_EQUAL(1, atomic_load(&hb_s_connects));
+    ASSERT_EQUAL(0, r.eof);
+    ASSERT_EQUAL(0, r.bclose);
+
+    // 2: exactly one PING read by B from the connect up to the gate
+    ASSERT_EQUAL(1, hb_b_pings_in(0, hb_gate));
+
+    // 3: paused with the PING outstanding, and its stamp moved
+    ASSERT_TRUE(hb_s_po_passes > 0);
+    ASSERT_TRUE(hb_s_po_values >= 2);
+
+    // 4: all delivered after the gate, and the waiting PONG was read
+    ASSERT_STR(HB_ALL8, r.seen);
+    ASSERT_TRUE(hb_s_pong_after_gate >= 1);
+}
+
+//------------------------------------------------------------------------------
+// C2: PING outstanding before the pause, B silent
+//------------------------------------------------------------------------------
+
+CTEST(hb_c2, ping_before_pause_peer_silent)
+{
+    uv_thread_t tid;
+    pthread_t bt;
+    hb_result r;
+    vws_svr* s = hb_setup(&tid, &bt, HB_B_BATCH_SILENT, false, &r);
+    ASSERT_NOT_NULL(s);
+
+    if (r.up)
+    {
+        for (int w = 0; w < BOUND_MS && hb_t0 == 0; w += 2)
+        {
+            vws_msleep(2);
+        }
+
+        r.batch = (hb_t0 != 0);
+
+        if (r.batch)
+        {
+            hb_until(hb_t0 + HB_HOLD_MS);
+            hb_open_gate();
+            hb_until(hb_gate + HB_AFTER_MS);
+        }
+    }
+
+    hb_teardown(s, &tid, &bt, &r);
+    hb_probe("C2", &r);
+    alarm(0);
+
+    ASSERT_TRUE(r.up);
+    ASSERT_TRUE(r.batch);
+
+    // 1: no close while paused: the first close is in a pass with
+    //    read_paused false, after the gate
+    ASSERT_TRUE( hb_s_close_at == 0 ||
+                 (hb_s_close_paused == 0 && hb_s_close_at > hb_gate) );
+
+    // 2: all delivered, before the close
+    ASSERT_STR(HB_ALL8, r.seen);
+    ASSERT_EQUAL(HB_NMSG, hb_s_close_seen);
+
+    // 3: closed one deadline after the held stamp; the stamp was held up to
+    //    the end of the pause
+    ASSERT_TRUE(hb_s_close_at != 0);
+    ASSERT_TRUE(hb_s_close_at - hb_s_close_ts > (uint64_t)HB_PONG_MS);
+    ASSERT_TRUE( hb_s_close_at - hb_s_close_ts <=
+                 (uint64_t)(HB_PONG_MS + 2 * HB_TICK_MS + 50) );
+    ASSERT_TRUE(hb_s_close_ts + HB_TICK_MS >= hb_s_close_lp);
+}
+
+//------------------------------------------------------------------------------
+// C3: dialer paused with one stashed frame
+//------------------------------------------------------------------------------
+
+CTEST(hb_c3, stashed_frame_at_paused_dialer)
+{
+    uv_thread_t tid;
+    pthread_t bt;
+    hb_result r;
+    vws_svr* s = hb_setup(&tid, &bt, HB_B_ANSWER, false, &r);
+    ASSERT_NOT_NULL(s);
+    vws_tcp_svr* tcp = (vws_tcp_svr*)s;
+    int client       = -1;
+    r.req_size       = -1;
+
+    if (r.up)
+    {
+        // Fill the requests queue from a separate client connection
+        client = server_connect(s);
+
+        if (client >= 0 && client_upgrade(client) == true)
+        {
+            vws_buffer* out = vws_buffer_new();
+
+            for (int i = 0; i < 5; i++)
+            {
+                char text[8];
+                snprintf(text, sizeof(text), "c%d", i);
+                append_frame(out, text);
+            }
+
+            ssize_t n = write(client, out->data, out->size);
+            (void)n;
+            vws_buffer_free(out);
+
+            if (seen_reaches(1, BOUND_MS) == true)
+            {
+                for (int w = 0; w < BOUND_MS; w += 10)
+                {
+                    if ( on_loop(tcp, job_queue_probe, BOUND_MS) == true &&
+                         g_req_size == QUEUE_CAP )
+                    {
+                        r.req_size = g_req_size;
+                        break;
+                    }
+
+                    vws_msleep(10);
+                }
+            }
+        }
+    }
+
+    if (r.req_size == QUEUE_CAP)
+    {
+        // The stashed frame, B -> dialer, on the peer link
+        hb_t0 = vws_now_ms();
+        hb_evt("EVT %6lld B end: wrote \"peered\"\n", (long long)hb_rel(hb_t0));
+        hb_write_frame(atomic_load(&hb_bfd), "peered");
+        r.batch = true;
+
+        hb_until(hb_t0 + HB_HOLD_MS);
+        r.peered_at_hold = hb_seen_index("peered");
+        hb_open_gate();
+
+        // On a redialed connection, B sends "peered2" at once
+        for (int w = 0; w < HB_AFTER_MS && atomic_load(&hb_bgen) < 2; w += 2)
+        {
+            vws_msleep(2);
+        }
+
+        if (atomic_load(&hb_bgen) >= 2)
+        {
+            for (int w = 0; w < 1000 && atomic_load(&hb_s_connects) < 2; w += 2)
+            {
+                vws_msleep(2);
+            }
+
+            r.p2_write = hb_rel(vws_now_ms());
+            hb_write_frame(atomic_load(&hb_bfd), "peered2");
+
+            for (int w = 0; w < BOUND_MS; w += 2)
+            {
+                if (hb_seen_index("peered2") >= 0)
+                {
+                    r.p2_seen = hb_rel(vws_now_ms());
+                    break;
+                }
+
+                vws_msleep(2);
+            }
+        }
+
+        hb_until(hb_gate + HB_AFTER_MS);
+    }
+
+    hb_teardown(s, &tid, &bt, &r);
+
+    if (client >= 0)
+    {
+        close(client);
+    }
+
+    hb_probe("C3", &r);
+    alarm(0);
+
+    ASSERT_TRUE(r.up);
+    ASSERT_EQUAL(QUEUE_CAP, r.req_size);
+    ASSERT_TRUE(hb_s_pause_first != 0);
+
+    // 1: no close, one dial, no EOF or reset at B
+    ASSERT_EQUAL(0, hb_s_closes);
+    ASSERT_EQUAL(1, r.dials);
+    ASSERT_EQUAL(0, r.eof);
+    ASSERT_EQUAL(0, r.bclose);
+
+    // 2: no PING read by B while the link is paused
+    ASSERT_EQUAL(0, hb_b_pings_in(hb_s_pause_first + 1, hb_gate));
+
+    // 3: the stashed frame is delivered after the gate
+    ASSERT_TRUE(r.peered_at_hold < 0);
+    ASSERT_TRUE(r.peered_end >= 0);
+}
+
+//------------------------------------------------------------------------------
+// Controls
+//------------------------------------------------------------------------------
+
+CTEST(hb_k1, never_paused_answered)
+{
+    uv_thread_t tid;
+    pthread_t bt;
+    hb_result r;
+    vws_svr* s = hb_setup(&tid, &bt, HB_B_ANSWER, true, &r);
+    ASSERT_NOT_NULL(s);
+
+    if (r.up)
+    {
+        vws_msleep(50);
+        hb_write_batch(atomic_load(&hb_bfd), 3, false);
+        r.batch = true;
+        hb_until(hb_t0 + HB_HOLD_MS + 200);
+    }
+
+    hb_teardown(s, &tid, &bt, &r);
+    hb_probe("K1", &r);
+    alarm(0);
+
+    ASSERT_TRUE(r.up);
+    ASSERT_EQUAL(0, hb_s_closes);
+    ASSERT_EQUAL(1, r.dials);
+    ASSERT_TRUE(hb_b_pings >= 3);
+    ASSERT_TRUE(hb_s_pongs <= hb_b_pings);
+    ASSERT_TRUE(hb_s_pongs >= hb_b_pings - 1);
+    ASSERT_STR("m0,m1,m2", r.seen);
+}
+
+CTEST(hb_k2, paused_less_than_deadline)
+{
+    uv_thread_t tid;
+    pthread_t bt;
+    hb_result r;
+    vws_svr* s = hb_setup(&tid, &bt, HB_B_ANSWER, false, &r);
+    ASSERT_NOT_NULL(s);
+
+    if (r.up)
+    {
+        vws_msleep(50);
+        hb_write_batch(atomic_load(&hb_bfd), HB_NMSG, false);
+        r.batch = true;
+        hb_until(hb_t0 + HB_K2_OPEN_MS);
+        hb_open_gate();
+        hb_until(hb_t0 + HB_HOLD_MS + 200);
+    }
+
+    hb_teardown(s, &tid, &bt, &r);
+    hb_probe("K2", &r);
+    alarm(0);
+
+    ASSERT_TRUE(r.up);
+    ASSERT_EQUAL(0, hb_s_closes);
+    ASSERT_EQUAL(1, r.dials);
+    ASSERT_STR(HB_ALL8, r.seen);
+}
+
+CTEST(hb_k3, never_paused_silent_closed)
+{
+    uv_thread_t tid;
+    pthread_t bt;
+    hb_result r;
+    vws_svr* s = hb_setup(&tid, &bt, HB_B_SILENT, true, &r);
+    ASSERT_NOT_NULL(s);
+
+    if (r.up)
+    {
+        // First PING ~HB_PING_MS after the connect, close one deadline
+        // (plus up to two ticks) later: well inside the hold.
+        hb_until(vws_now_ms() + HB_HOLD_MS);
+    }
+
+    hb_teardown(s, &tid, &bt, &r);
+    hb_probe("K3", &r);
+    alarm(0);
+
+    ASSERT_TRUE(r.up);
+    ASSERT_TRUE(hb_b_pings >= 1);
+    ASSERT_TRUE(hb_s_close_at != 0);
+    // Lower bound from the server's own stamp (B reads the PING up to a ms
+    // later); upper bound from the PING B read.
+    ASSERT_TRUE(hb_s_close_at - hb_s_close_ts > (uint64_t)HB_PONG_MS);
+    ASSERT_TRUE( hb_s_close_at - hb_b_ping_at[0] <=
+                 (uint64_t)(HB_PONG_MS + 2 * HB_TICK_MS + 50) );
+}
 
 int main(int argc, const char* argv[])
 {

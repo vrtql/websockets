@@ -1722,9 +1722,24 @@ void uv_thread(uv_async_t* handle)
 
             if (c != NULL)
             {
-                if ( server->pong_deadline_ms > 0 &&
-                     c->ping_outstanding &&
-                     (now - c->ping_sent_ts) > (uint64_t)server->pong_deadline_ms )
+                if (peer->info.cnx->read_paused == true)
+                {
+                    // The link is paused by request-queue backpressure: we are
+                    // not reading from it, so a PONG the peer has sent cannot
+                    // be seen. It is not judged while paused: no close and no
+                    // new PING. The clock of an outstanding PING is held, so
+                    // the peer has the whole deadline again once reading
+                    // resumes. The resume runs after this sweep in the same
+                    // pass, so the held clock is at most one pass old then.
+                    if (c->ping_outstanding)
+                    {
+                        c->ping_sent_ts = now;
+                    }
+                }
+                else if ( server->pong_deadline_ms > 0 &&
+                          c->ping_outstanding &&
+                          (now - c->ping_sent_ts)
+                              > (uint64_t)server->pong_deadline_ms )
                 {
                     // Frozen peer: an outstanding PING went unanswered past the
                     // deadline. Transition the peer OUT of CONNECTED first --
