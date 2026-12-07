@@ -554,6 +554,19 @@ if(BUILD_SERVER)
   add_test(NAME test_svr_heartbeat_monotonic COMMAND test_svr_heartbeat_monotonic)
   add_dependencies(test_svr_heartbeat_monotonic static_test_lib static_lib)
 
+  # The result of a peer dial stored by a worker is kept by the sweep. A
+  # one-shot --wrap on uv_mutex_unlock (pass-through unless a cell arms it)
+  # holds the loop thread once after it queues the dial request.
+  add_executable(test_svr_peer_dial_order test_svr_peer_dial_order.c)
+  target_include_directories(test_svr_peer_dial_order PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/.. ${PREFIX}/include)
+  target_link_libraries(test_svr_peer_dial_order PRIVATE
+    static_test_lib static_lib ${OS_LIBS} -lm)
+  target_link_options(test_svr_peer_dial_order PRIVATE
+    -Wl,--wrap=uv_mutex_unlock)
+  add_test(NAME test_svr_peer_dial_order COMMAND test_svr_peer_dial_order)
+  add_dependencies(test_svr_peer_dial_order static_test_lib static_lib)
+
   # SP3: inetd mode (adopted fd over a loopback pair, auto-stop).
   add_executable(test_svr_sp3 test_svr_sp3.c)
   target_include_directories(test_svr_sp3 PRIVATE

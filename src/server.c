@@ -1574,17 +1574,22 @@ void uv_thread(uv_async_t* handle)
             // Flag as closed connection
             vws_set_flag(&block->flags, VWS_SVR_STATE_PEER_CONNECT);
 
+            // Set to pending BEFORE the block is queued. Once the push has
+            // published the block a worker may run the whole dial and store
+            // its result (CLOSED or RECONNECTED) at any moment; that result
+            // must be the last write. Storing here puts this write ahead of
+            // the queue's critical section, so the worker's write always
+            // follows it.
+            peer->state = VWS_PEER_PENDING;
+
             // Queue request. This is the loop thread: never wait for room
-            // [aacc293ad2]. If the queue is full the peer stays CLOSED and the
-            // next pass (the 200 ms peer tick keeps running while a peer is
-            // offline) tries again.
-            if (queue_try_push(&server->requests, block) == true)
+            // [aacc293ad2]. If the queue is full the block was never
+            // published, so this thread is still the only writer: the peer
+            // goes back to CLOSED and the next pass (the 200 ms peer tick
+            // keeps running while a peer is offline) tries again.
+            if (queue_try_push(&server->requests, block) == false)
             {
-                // Set to pending
-                peer->state = VWS_PEER_PENDING;
-            }
-            else
-            {
+                peer->state = VWS_PEER_CLOSED;
                 svr_data_dispose(block);
             }
         }
