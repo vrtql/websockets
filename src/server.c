@@ -12,10 +12,108 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/resource.h>
+#include <pthread.h>
+#include <signal.h>
+#include <time.h>
 #endif
 
 #include "server.h"
 #include "websocket.h"
+
+//------------------------------------------------------------------------------
+// SIGPIPE and the loop thread
+//------------------------------------------------------------------------------
+
+// The server loop writes to its connections on the thread that runs the loop.
+// While the loop runs, that thread keeps SIGPIPE blocked, so a write to a
+// connection the peer has already closed returns an error to the loop and the
+// connection is closed in the normal way from the read side. Only the calling
+// thread's mask is used: the process's signal settings are never changed, and
+// the caller's mask is put back when the loop is left.
+//
+// The block is taken AFTER the worker pool exists. A new thread starts with
+// the mask of the thread that created it, so workers (and anything they
+// start) keep the mask the caller of the run function had.
+
+typedef struct svr_sigpipe_guard
+{
+#if !defined(__windows__)
+    // The calling thread's mask before the block
+    sigset_t oldmask;
+#endif
+
+    // True if the block was taken (and so must be undone)
+    int blocked;
+
+    // True if a SIGPIPE was already pending before the block
+    int was_pending;
+
+} svr_sigpipe_guard;
+
+// Block SIGPIPE on the calling thread. Pair with svr_sigpipe_restore().
+static void svr_sigpipe_block(svr_sigpipe_guard* guard)
+{
+    guard->blocked     = 0;
+    guard->was_pending = 1;
+
+#if !defined(__windows__)
+
+    sigset_t block;
+    sigset_t pending;
+    sigemptyset(&block);
+    sigaddset(&block, SIGPIPE);
+
+    // Was a SIGPIPE already pending? If the query fails, assume it was
+    // (conservative: never take away a signal the loop did not cause).
+    if (sigpending(&pending) == 0)
+    {
+        guard->was_pending = sigismember(&pending, SIGPIPE);
+    }
+
+    // If the mask call fails nothing was blocked, so restore does nothing.
+    if (pthread_sigmask(SIG_BLOCK, &block, &guard->oldmask) == 0)
+    {
+        guard->blocked = 1;
+    }
+
+#endif
+}
+
+// Undo svr_sigpipe_block(): take off a SIGPIPE the loop's own writes left
+// pending on this thread, then put the caller's mask back.
+static void svr_sigpipe_restore(svr_sigpipe_guard* guard)
+{
+#if !defined(__windows__)
+
+    if (guard->blocked == 0)
+    {
+        return;
+    }
+
+    if (guard->was_pending == 0)
+    {
+        sigset_t block;
+        sigset_t pending;
+        sigemptyset(&block);
+        sigaddset(&block, SIGPIPE);
+
+        if (sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE))
+        {
+            // Non-blocking: the signal is already pending.
+            struct timespec zero = { 0, 0 };
+            sigtimedwait(&block, NULL, &zero);
+        }
+    }
+
+    pthread_sigmask(SIG_SETMASK, &guard->oldmask, NULL);
+    guard->blocked = 0;
+
+#else
+
+    (void)guard;
+
+#endif
+}
 
 //------------------------------------------------------------------------------
 // Monotonic clock
@@ -2070,6 +2168,11 @@ int vws_tcp_svr_run(vws_tcp_svr* server, cstr host, int port)
         vws.trace(VL_INFO, "vws_tcp_svr_run(%p): Starting uv_run()", server);
     }
 
+    // The worker pool exists: from here to the end of this function the loop
+    // thread keeps SIGPIPE blocked (see svr_sigpipe_block).
+    svr_sigpipe_guard sigpipe_guard;
+    svr_sigpipe_block(&sigpipe_guard);
+
     while (vws_tcp_svr_is_running(server))
     {
         // Run UV loop. This runs indefinitely, passing network I/O and and out
@@ -2116,6 +2219,9 @@ int vws_tcp_svr_run(vws_tcp_svr* server, cstr host, int port)
 
     // Set state to halted
     server->state = VS_HALTED;
+
+    // Put the caller's signal mask back
+    svr_sigpipe_restore(&sigpipe_guard);
 
     // C-SVR-6: release the network thread's thread-local error state. svr_on_connect
     // and other reactor callbacks run on this thread and may set vws.e.text; left
@@ -2172,6 +2278,11 @@ int vws_tcp_svr_run_adopt(vws_tcp_svr* server)
                    server );
     }
 
+    // The worker pool exists: from here to the end of this function the loop
+    // thread keeps SIGPIPE blocked (see svr_sigpipe_block).
+    svr_sigpipe_guard sigpipe_guard;
+    svr_sigpipe_block(&sigpipe_guard);
+
     while (vws_tcp_svr_is_running(server))
     {
         // Run UV loop. This runs indefinitely, passing network I/O and and out
@@ -2218,6 +2329,9 @@ int vws_tcp_svr_run_adopt(vws_tcp_svr* server)
 
     // Set state to halted
     server->state = VS_HALTED;
+
+    // Put the caller's signal mask back
+    svr_sigpipe_restore(&sigpipe_guard);
 
     // C-SVR-6: release the network thread's thread-local error state (same as
     // vws_tcp_svr_run).
@@ -2469,6 +2583,13 @@ int vws_tcp_svr_inetd_run(vws_tcp_svr* server, vws_sockfd_t sockfd)
     ci->cnx          = cnx;
     ci->cid          = cnx->cid;
 
+    // The worker pool exists and the client is attached: from here to the end
+    // of this function the loop thread keeps SIGPIPE blocked (see
+    // svr_sigpipe_block). Taken before the callbacks below, which may already
+    // write to the client.
+    svr_sigpipe_guard sigpipe_guard;
+    svr_sigpipe_block(&sigpipe_guard);
+
     // Call svr_on_connect() handler to complete initialization
     server->on_connect(cnx);
 
@@ -2488,6 +2609,9 @@ int vws_tcp_svr_inetd_run(vws_tcp_svr* server, vws_sockfd_t sockfd)
     // Now, the handle is associated with the socket and is ready to be used.
     // Start the libuv loop.
     uv_run(server->loop, UV_RUN_DEFAULT);
+
+    // Put the caller's signal mask back
+    svr_sigpipe_restore(&sigpipe_guard);
 
     // C-SVR-6: release this thread's thread-local error state (same pattern as
     // vws_tcp_svr_run). Thread-local only -- safe whether inetd_run was invoked
@@ -2890,6 +3014,11 @@ void tcp_svr_dtor(vws_tcp_svr* svr)
     // Walk the loop to close everything
     uv_walk(svr->loop, on_uv_walk, NULL);
 
+    // This last run of the loop can still write: keep SIGPIPE blocked on the
+    // calling thread for its duration (see svr_sigpipe_block).
+    svr_sigpipe_guard sigpipe_guard;
+    svr_sigpipe_block(&sigpipe_guard);
+
     while (uv_loop_close(svr->loop))
     {
         // Run the loop until there are no more active handles
@@ -2898,6 +3027,9 @@ void tcp_svr_dtor(vws_tcp_svr* svr)
             uv_run(svr->loop, UV_RUN_DEFAULT);
         }
     }
+
+    // Put the caller's signal mask back
+    svr_sigpipe_restore(&sigpipe_guard);
 
     // Free loop
     vws.free(svr->loop);

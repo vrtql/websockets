@@ -86,7 +86,8 @@ if(BUILD_SERVER)
     test_svr_peerclose
     test_svr_failstop
     test_svr_splitbody
-    test_svr_adopt_wake )
+    test_svr_adopt_wake
+    test_svr_sigpipe )
 endif()
 
 foreach(x ${test_targets})
