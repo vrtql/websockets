@@ -891,7 +891,7 @@ openssl_reread:
     return n;
 }
 
-// F-S2 / ga-fix (A) UNIFY: SSL_read and SSL_write both go via OpenSSL's socket
+// SSL_read and SSL_write both go via OpenSSL's socket
 // BIO, which calls write() WITHOUT MSG_NOSIGNAL (SSL_read writes during a
 // renegotiation), so a broken-pipe op raises SIGPIPE and -- under the default
 // disposition -- terminates the process. libvai is EMBEDDED, so we must NOT

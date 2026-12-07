@@ -11,13 +11,13 @@
 // through it, the reconnect branch (~:1090) never re-fires (silent
 // partition), and the unrecoverable report never triggers.
 //
-// WIRE-REACHABLE TRIGGER (this harness, wa2 repro shape WA-A-1): one
+// WIRE-REACHABLE TRIGGER (this harness): one
 // garbage (non-vrtql_msg) websocket payload on an established peer link.
 // The msg layer's deserialize fails (msg_svr_client_ws_msg_in, ~:3553) ->
 // vws_tcp_svr_close -> CLOSE arm -> uv_close with NO peer feedback.
 //
 // CELLS (select via WF2_CELL env; ports via WF2_PORT_A / WF2_PORT_B — both
-// REQUIRED, no defaults: runs only inside a wf1-announced port slot):
+// REQUIRED, no defaults: runs only inside an announced port slot):
 //
 //   garbage_close_feedback
 //     Carrier A = vrtql_msg_svr owning a peer link dialed to carrier B

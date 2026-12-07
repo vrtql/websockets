@@ -694,6 +694,10 @@ interactions: `CLOSE` terminates a connection, `PING` checks liveness, and
 `PONG` answers a ping. Text frames carry Unicode text; binary frames carry
 arbitrary bytes.
 
+The server accepts client frames whether or not they are masked, and VSA's own
+links (broker to broker, client to VSA) send unmasked frames by design, to save
+the cost of masking.
+
 As noted under [Concepts](#concepts), the library rejects any single frame whose
 payload exceeds `VWS_MAX_FRAME_SIZE` (64 MiB) as a `FRAME_ERROR`, before
 allocating memory for it; the cap is a compile-time `#define` in

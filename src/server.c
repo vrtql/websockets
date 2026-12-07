@@ -2550,8 +2550,8 @@ void vws_tcp_svr_inetd_stop(vws_tcp_svr* server)
 // that misreading. Removed (file-internal function, single caller). NOTE: the
 // full-TCP-connect reachability probe below is left AS IS on purpose --
 // removing it is a behavior change (double connect load + TOCTOU window are
-// real but the probe also gates the PEER_CONNECT fast-fail arm); flagged to
-// wf1 for a ruling rather than changed here.
+// real but the probe also gates the PEER_CONNECT fast-fail arm); left for a
+// separate decision rather than changed here.
 bool svr_resolve(cstr host, int port)
 {
     vws_sockfd_t sockfd = VWS_INVALID_SOCKET;

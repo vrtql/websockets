@@ -181,7 +181,7 @@ add_custom_target(test_connect_timeout_leakcheck
           --child-silent-after-fork=yes
           --suppressions=${VWS_VALGRIND_SUPPRESS} ./test_connect_timeout )
 
-# PERMANENT regression gate (ga-fix, we1): the SSL-SIGPIPE seam. Asserts every
+# PERMANENT regression gate: the SSL-SIGPIPE seam. Asserts every
 # raw SSL_read/SSL_write in socket.c + async.c lives ONLY inside the shared
 # ssl_read_nosigpipe / ssl_write_nosigpipe guards; FAILS THE BUILD if a future
 # edit re-adds a raw SSL op that bypasses the SIGPIPE guard. Comment/string
@@ -194,7 +194,7 @@ if(Python3_FOUND)
     COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/ssl_sigpipe_guard.py
             ${CMAKE_CURRENT_SOURCE_DIR}/..
-    COMMENT "ga-fix gate: SSL-SIGPIPE seam (no raw SSL ops outside the guards)")
+    COMMENT "SSL-SIGPIPE gate: no raw SSL ops outside the guards")
   add_dependencies(test_socket_ssl ssl_sigpipe_guard_check)
   add_dependencies(test_async ssl_sigpipe_guard_check)
   add_test(NAME ssl_sigpipe_guard

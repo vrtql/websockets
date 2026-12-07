@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# PERMANENT regression gate (ga-fix, we1): the SSL-SIGPIPE seam.
+# PERMANENT regression gate: the SSL-SIGPIPE seam.
 #
 # Every SSL_read/SSL_write on the SSL path MUST route through the shared
 # ssl_read_nosigpipe / ssl_write_nosigpipe guards (defined in socket.c) so a
