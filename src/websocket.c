@@ -1309,6 +1309,13 @@ cstr vws_accept_key(cstr key)
 int verify_handshake(const char* key, const char* response)
 {
     char* hash = vws_accept_key(key);
+
+    if (hash == NULL)
+    {
+        // No accept key could be computed: the handshake is not verified
+        return 0;
+    }
+
     int result = strcmp(hash, response);
     vws.free(hash);
 

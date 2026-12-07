@@ -81,7 +81,6 @@ if(BUILD_SERVER)
     test_ws_server
     test_inetd_server
     test_msg_server
-    test_svr_http_cov
     test_address_pool_generation
     test_svr_peerclose
     test_svr_failstop
@@ -107,6 +106,28 @@ foreach(x ${test_targets})
   add_dependencies(${x} static_test_lib)
   add_dependencies(${x} static_lib)
 endforeach(x)
+
+# test_svr_http_cov: same build as the loop above, plus a countdown --wrap on
+# BIO_new (accept-key allocation failure on the upgrade path).
+if(BUILD_SERVER)
+  add_executable(test_svr_http_cov test_svr_http_cov.c)
+  target_include_directories(test_svr_http_cov PRIVATE ${PREFIX}/include)
+  target_link_options(test_svr_http_cov PRIVATE -Wl,--wrap=BIO_new)
+  target_link_libraries(test_svr_http_cov PRIVATE
+    static_test_lib static_lib ${OS_LIBS} -lm)
+
+  if(WIN32)
+    target_link_libraries(test_svr_http_cov PRIVATE ws2_32)
+  endif()
+
+  add_test(NAME test_svr_http_cov COMMAND test_svr_http_cov)
+
+  add_custom_target(test_svr_http_cov_leakcheck
+    COMMAND valgrind --leak-check=full --show-reachable=yes
+            --suppressions=${VWS_VALGRIND_SUPPRESS} ./test_svr_http_cov )
+  add_dependencies(test_svr_http_cov static_test_lib)
+  add_dependencies(test_svr_http_cov static_lib)
+endif()
 
 # The async reactor test needs the shared SSL test harness (ssl_test_util.c:
 # D1 localhost-cert trust + the BIO-pair / real-fd TLS control servers) and the
@@ -385,7 +406,7 @@ add_dependencies(test_message static_test_lib static_lib)
 # shadow static_lib's websocket.o (never pulled). One-shot --wrap on RAND_bytes
 # (masking + key gen) and vws_socket_write (the process_frame + send responses).
 # Countdown --wrap on BIO_new / BIO_new_mem_buf (base64 allocation failure).
-# These BIO wraps are on test_ws_frame ONLY.
+# test_svr_http_cov also wraps BIO_new (its own block above).
 # Covers the non-transport surface (framing / dispatch / msg assembly /
 # generators / key helpers); the SSL/socket transport is out of scope.
 add_executable(test_ws_frame test_ws_frame.c)

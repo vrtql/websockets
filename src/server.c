@@ -4457,13 +4457,24 @@ static void ws_svr_process_input(vws_svr_cnx* cnx)
                     return;
                 }
 
+                cstr ac = vws_accept_key(key);
+
+                if (ac == NULL)
+                {
+                    vws.error(VE_RT, "Error: accept key computation failed");
+
+                    // Close connection
+                    svr_cnx_close_now(cnx);
+
+                    return;
+                }
+
                 vws_buffer* http = vws_buffer_new();
 
                 vws_buffer_printf(http, "HTTP/1.1 101 Switching Protocols\r\n");
                 vws_buffer_printf(http, "Upgrade: websocket\r\n");
                 vws_buffer_printf(http, "Connection: Upgrade\r\n");
 
-                cstr ac = vws_accept_key(key);
                 vws_buffer_printf(http, "Sec-WebSocket-Accept: %s\r\n", ac);
                 vws.free(ac);
 

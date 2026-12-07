@@ -457,7 +457,7 @@ typedef struct vws_cnx
  *
  * @param key The input key
  * @return Returns the accept key on the heap. Caller MUST call free() on return
- * value
+ * value. Returns NULL on failure.
  *
  * @ingroup ConnectionFunctions
  */

@@ -1088,6 +1088,30 @@ CTEST(b64_key, null)
     ASSERT_NULL(k);
 }
 
+// verify_handshake when the accept key cannot be computed: a BIO allocation
+// failure inside vws_accept_key (N = 1 the mem BIO, N = 2 the base64 BIO)
+// must fail the handshake. The counter is read and disarmed before any
+// assert, so a failed assert cannot leave it armed for a later cell.
+CTEST(verify_handshake_bio, null)
+{
+    cstr key    = "dGhlIHNhbXBsZSBub25jZQ==";
+    cstr accept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+
+    for (int n = 1; n <= 2; n++)
+    {
+        g_bio_fail_at = n;
+        int ok        = verify_handshake(key, accept);
+        int left      = g_bio_fail_at;
+        g_bio_fail_at = 0;
+
+        ASSERT_FALSE(ok);
+        ASSERT_EQUAL(0, left);
+    }
+
+    // Control, hook disarmed: the same key and accept value verify.
+    ASSERT_TRUE(verify_handshake(key, accept));
+}
+
 CTEST(b64_roundtrip, ok)
 {
     // Last: the wrap is disarmed and BIO_new reaches __real again.

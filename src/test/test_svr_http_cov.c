@@ -35,6 +35,8 @@
 #include <stdatomic.h>
 #include <string.h>
 
+#include <openssl/bio.h>
+
 static cstr server_host = "127.0.0.1";
 static int  server_port = 10195;
 
@@ -42,6 +44,30 @@ static const int WATCHDOG_SECONDS = 90;
 
 static atomic_int upgrade_count;    // on_upgrade firings
 static atomic_int http_read_count;  // on_http_read firings
+
+// Countdown fault injection on BIO_new (linked with -Wl,--wrap=BIO_new).
+// g_bio_fail_at = N makes the Nth BIO_new call return NULL, then the wrap
+// disarms itself. 0 = off: a pure pass-through, so the other cells are
+// unchanged. The server loop thread calls BIO_new while a test thread arms
+// and reads the counter, so it is atomic. g_bio_calls counts every BIO_new
+// call, armed or not; a cell uses it to see that the server has finished
+// setting up a new connection before it arms the countdown.
+extern BIO* __real_BIO_new(const BIO_METHOD* type);
+static atomic_int g_bio_fail_at;
+static atomic_int g_bio_calls;
+
+BIO* __wrap_BIO_new(const BIO_METHOD* type)
+{
+    atomic_fetch_add(&g_bio_calls, 1);
+
+    if (atomic_load(&g_bio_fail_at) > 0 &&
+        atomic_fetch_sub(&g_bio_fail_at, 1) == 1)
+    {
+        return NULL;
+    }
+
+    return __real_BIO_new(type);
+}
 
 // rc from the URL so the hook is configured once, pre-spawn, and never
 // mutated: /keep -> 0 (keep reading), /again -> 1 (fresh request message),
@@ -273,6 +299,107 @@ CTEST(svr_http_cov, upgrade_missing_key)
                 !buf_contains(s->buffer, "101"));
 
     vws_socket_free(s);
+}
+
+// --- upgrade whose accept key cannot be computed -> close, no 101 -------
+// A BIO allocation failure inside the accept-key computation (N = 1 the mem
+// BIO, N = 2 the base64 BIO) must be refused like a request with no key.
+//
+// When the server accepts a connection it builds a per-connection websocket
+// object on the loop thread, and that constructor generates a key: one base64
+// encode, two BIO_new calls. This happens some time after the client's
+// connect returns. A countdown armed too early is spent there and the accept
+// key is computed normally. So each round waits until those two calls have
+// been seen, and only then arms; from that point the accept key is the only
+// BIO_new caller until the request has been answered. The counter is read and
+// disarmed before any assert.
+
+enum { BIO_CALLS_PER_ACCEPT = 2 };
+
+// Wait (bounded, ~2s) until the server has made its connect-time BIO_new
+// calls for the connection just opened; true if it did.
+static bool wait_for_accept_setup(void)
+{
+    for (int i = 0; i < 40; i++)
+    {
+        if (atomic_load(&g_bio_calls) >= BIO_CALLS_PER_ACCEPT)
+        {
+            return true;
+        }
+
+        vws_msleep(50);
+    }
+
+    return atomic_load(&g_bio_calls) >= BIO_CALLS_PER_ACCEPT;
+}
+
+static const char upgrade_req[] =
+    "GET /chat HTTP/1.1\r\n"
+    "Host: x\r\n"
+    "Upgrade: websocket\r\n"
+    "Connection: Upgrade\r\n"
+    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+    "Sec-WebSocket-Version: 13\r\n"
+    "Sec-WebSocket-Protocol: chat\r\n"
+    "\r\n";
+
+CTEST(upgrade_accept_key, null)
+{
+    ensure_server();
+
+    int before = atomic_load(&upgrade_count);
+
+    for (int n = 1; n <= 2; n++)
+    {
+        atomic_store(&g_bio_calls, 0);
+
+        vws_socket* s = cnx_open();
+        bool settled  = wait_for_accept_setup();
+
+        // Short read timeout: if the server keeps the connection open,
+        // wait_for_close ends inside the watchdog and the assert reports it.
+        ASSERT_TRUE(vws_socket_set_timeout(s, 1));
+
+        atomic_store(&g_bio_fail_at, n);
+        send_str(s, upgrade_req);
+
+        bool closed = wait_for_close(s);
+        bool no101  = s->buffer->size == 0 || !buf_contains(s->buffer, "101");
+        int  left   = atomic_exchange(&g_bio_fail_at, 0);
+        int  calls  = atomic_load(&g_bio_calls);
+
+        // One line per round, so a failing run states what the client saw.
+        fprintf(stderr,
+                "upgrade_accept_key n=%d settled=%d closed=%d no101=%d "
+                "left=%d calls=%d size=%zu\n",
+                n, (int)settled, (int)closed, (int)no101, left, calls,
+                s->buffer->size);
+
+        vws_socket_free(s);
+
+        ASSERT_TRUE(settled);
+        ASSERT_TRUE(closed);
+        ASSERT_TRUE(no101);
+        ASSERT_EQUAL(0, left);
+    }
+
+    // on_upgrade did not fire for the refused rounds.
+    ASSERT_TRUE(atomic_load(&upgrade_count) == before);
+
+    // Control, hook disarmed: the same request on a new connection gets its
+    // 101 with the RFC 6455 accept value, so the server survived and the
+    // request is good.
+    vws_socket* s = cnx_open();
+    send_str(s, upgrade_req);
+
+    bool got101    = read_until(s, "101 Switching Protocols");
+    bool gotaccept = read_until(s,
+        "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+
+    vws_socket_free(s);
+
+    ASSERT_TRUE(got101);
+    ASSERT_TRUE(gotaccept);
 }
 
 // --- upgrade WITH subprotocol -> 101 echoes it; on_upgrade fires --------
