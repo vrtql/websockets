@@ -49,6 +49,41 @@ int __wrap_RAND_bytes(unsigned char* buf, int num)
     return __real_RAND_bytes(buf, num);
 }
 
+// Countdown fault injection on the BIO constructors used by
+// vws_base64_encode / vws_base64_decode (vws.c, reached through static_lib).
+// g_bio_fail_at = N makes the Nth BIO_new / BIO_new_mem_buf call (the two
+// share one count) return NULL, then the wrap disarms itself. 0 = off.
+extern BIO* __real_BIO_new(const BIO_METHOD* type);
+extern BIO* __real_BIO_new_mem_buf(const void* buf, int len);
+static int g_bio_fail_at = 0;
+
+static int bio_fail_now(void)
+{
+    if (g_bio_fail_at > 0 && --g_bio_fail_at == 0)
+    {
+        return 1;
+    }
+    return 0;
+}
+
+BIO* __wrap_BIO_new(const BIO_METHOD* type)
+{
+    if (bio_fail_now())
+    {
+        return NULL;
+    }
+    return __real_BIO_new(type);
+}
+
+BIO* __wrap_BIO_new_mem_buf(const void* buf, int len)
+{
+    if (bio_fail_now())
+    {
+        return NULL;
+    }
+    return __real_BIO_new_mem_buf(buf, len);
+}
+
 // process_frame sends CLOSE/PING responses via vws_socket_write -> wrap it so
 // no live socket is needed (echo the size). A copy of the last write is kept
 // so a cell can check the close frame that was sent.
@@ -1001,6 +1036,74 @@ CTEST(ws, generate_key)
     char* fail = generate_websocket_key();   // RAND_bytes fails -> NULL
     g_rand_fail = 0;
     ASSERT_NULL(fail);
+}
+
+//------------------------------------------------------------------------------
+// base64 BIO allocation failure: each BIO in its own suite so a case can be
+// run alone (ctest suite-name prefix filter). Every case checks the wrap was
+// consumed, so the NULL path really ran.
+//------------------------------------------------------------------------------
+
+CTEST(b64_enc_mem, null)
+{
+    g_bio_fail_at = 1;   // first BIO_new: the mem BIO
+    char* e = vws_base64_encode((const unsigned char*)"abc", 3);
+    ASSERT_EQUAL(0, g_bio_fail_at);
+    ASSERT_NULL(e);
+}
+
+CTEST(b64_enc_b64, null)
+{
+    g_bio_fail_at = 2;   // second BIO_new: the base64 BIO (mem BIO is freed)
+    char* e = vws_base64_encode((const unsigned char*)"abc", 3);
+    ASSERT_EQUAL(0, g_bio_fail_at);
+    ASSERT_NULL(e);
+}
+
+CTEST(b64_dec_mem, null)
+{
+    size_t n = 99;
+    g_bio_fail_at = 1;   // BIO_new_mem_buf
+    unsigned char* d = vws_base64_decode("YWJj", &n);
+    ASSERT_EQUAL(0, g_bio_fail_at);
+    ASSERT_NULL(d);
+    ASSERT_EQUAL(0, (int)n);
+}
+
+CTEST(b64_dec_b64, null)
+{
+    size_t n = 99;
+    g_bio_fail_at = 2;   // the base64 BIO (mem_buf BIO is freed)
+    unsigned char* d = vws_base64_decode("YWJj", &n);
+    ASSERT_EQUAL(0, g_bio_fail_at);
+    ASSERT_NULL(d);
+    ASSERT_EQUAL(0, (int)n);
+}
+
+CTEST(b64_key, null)
+{
+    g_bio_fail_at = 2;   // generate_websocket_key -> encode, base64 BIO
+    char* k = generate_websocket_key();
+    ASSERT_EQUAL(0, g_bio_fail_at);
+    ASSERT_NULL(k);
+}
+
+CTEST(b64_roundtrip, ok)
+{
+    // Last: the wrap is disarmed and BIO_new reaches __real again.
+    ASSERT_EQUAL(0, g_bio_fail_at);
+    char* e = vws_base64_encode((const unsigned char*)"abc", 3);
+    ASSERT_NOT_NULL(e);
+    ASSERT_STR("YWJj", e);
+
+    size_t n = 0;
+    unsigned char* d = vws_base64_decode(e, &n);
+    ASSERT_NOT_NULL(d);
+    ASSERT_EQUAL(3, (int)n);
+    ASSERT_DATA((const unsigned char*)"abc", 3, d, n);
+
+    vws.free(e);
+    vws.free(d);
 }
 
 CTEST(ws, send_wrappers)

@@ -384,13 +384,16 @@ add_dependencies(test_message static_test_lib static_lib)
 # #includes websocket.c (statics + isolated coverage); the #included symbols
 # shadow static_lib's websocket.o (never pulled). One-shot --wrap on RAND_bytes
 # (masking + key gen) and vws_socket_write (the process_frame + send responses).
+# Countdown --wrap on BIO_new / BIO_new_mem_buf (base64 allocation failure).
+# These BIO wraps are on test_ws_frame ONLY.
 # Covers the non-transport surface (framing / dispatch / msg assembly /
 # generators / key helpers); the SSL/socket transport is out of scope.
 add_executable(test_ws_frame test_ws_frame.c)
 target_include_directories(test_ws_frame PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/.. ${PREFIX}/include)
 target_link_options(test_ws_frame PRIVATE
-  -Wl,--wrap=RAND_bytes -Wl,--wrap=vws_socket_write)
+  -Wl,--wrap=RAND_bytes -Wl,--wrap=vws_socket_write
+  -Wl,--wrap=BIO_new -Wl,--wrap=BIO_new_mem_buf)
 target_link_libraries(test_ws_frame PRIVATE
   static_test_lib static_lib ${OS_LIBS} -lm)
 

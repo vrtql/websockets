@@ -1020,6 +1020,15 @@ char* vws_base64_encode(const unsigned char* data, size_t length)
     BIO* bio    = BIO_new(BIO_s_mem());
     BIO* base64 = BIO_new(BIO_f_base64());
 
+    // Either allocation can fail: return NULL, the error value the callers
+    // already check. BIO_free(NULL) is a no-op.
+    if (bio == NULL || base64 == NULL)
+    {
+        BIO_free(bio);
+        BIO_free(base64);
+        return NULL;
+    }
+
     BIO_set_flags(base64, BIO_FLAGS_BASE64_NO_NL);
     BIO_push(base64, bio);
     BIO_write(base64, data, length);
@@ -1042,6 +1051,16 @@ unsigned char* vws_base64_decode(const char* data, size_t* size)
 {
     BIO* bio    = BIO_new_mem_buf(data, -1);
     BIO* base64 = BIO_new(BIO_f_base64());
+
+    // Either allocation can fail: return NULL with size 0, checked before the
+    // output buffer is allocated. BIO_free(NULL) is a no-op.
+    if (bio == NULL || base64 == NULL)
+    {
+        BIO_free(bio);
+        BIO_free(base64);
+        *size = 0;
+        return NULL;
+    }
 
     BIO_set_flags(base64, BIO_FLAGS_BASE64_NO_NL);
     BIO_push(base64, bio);
