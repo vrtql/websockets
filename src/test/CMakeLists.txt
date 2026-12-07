@@ -163,7 +163,11 @@ add_custom_target(test_async_leakcheck
 add_executable(test_socket_ssl test_socket_ssl.c ssl_test_util.c)
 target_include_directories(test_socket_ssl PRIVATE ${PREFIX}/include)
 target_link_libraries(test_socket_ssl PRIVATE static_test_lib static_lib ${OS_LIBS} -lm)
-target_link_options(test_socket_ssl PRIVATE -Wl,--wrap=poll)
+# The TLS setup cells wrap the server-name call (SSL_ctrl), the host-name
+# call and SSL_connect: pass-through unless a cell arms them (one-shot).
+target_link_options(test_socket_ssl PRIVATE -Wl,--wrap=poll
+  -Wl,--wrap=SSL_ctrl -Wl,--wrap=X509_VERIFY_PARAM_set1_host
+  -Wl,--wrap=SSL_connect)
 
 if(WIN32)
   target_link_libraries(test_socket_ssl PRIVATE ws2_32)
@@ -175,6 +179,22 @@ add_dependencies(test_socket_ssl static_test_lib static_lib)
 add_custom_target(test_socket_ssl_leakcheck
   COMMAND valgrind --leak-check=full --show-reachable=yes
           --suppressions=${VWS_VALGRIND_SUPPRESS} ./test_socket_ssl )
+
+# TLS client context setup with a failing minimum-version call. The context is
+# made once per process, so the cell needs a process of its own. One-shot
+# --wrap on SSL_CTX_ctrl, pass-through otherwise.
+add_executable(test_socket_ssl_init test_socket_ssl_init.c ssl_test_util.c)
+target_include_directories(test_socket_ssl_init PRIVATE ${PREFIX}/include)
+target_link_libraries(test_socket_ssl_init PRIVATE
+  static_test_lib static_lib ${OS_LIBS} -lm)
+target_link_options(test_socket_ssl_init PRIVATE -Wl,--wrap=SSL_CTX_ctrl)
+
+if(WIN32)
+  target_link_libraries(test_socket_ssl_init PRIVATE ws2_32)
+endif()
+
+add_test(NAME test_socket_ssl_init COMMAND test_socket_ssl_init)
+add_dependencies(test_socket_ssl_init static_test_lib static_lib)
 
 # Connect with a time limit (vws_socket_connect_timeout / vws_connect_timeout):
 # TCP, TLS and WebSocket-upgrade limits on loopback, plus a characterisation

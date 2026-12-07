@@ -65,8 +65,17 @@ static void vws_ssl_init_do(void)
         return;
     }
 
-    /* Require TLS 1.2+ */
-    SSL_CTX_set_min_proto_version(vws_ssl_ctx, TLS1_2_VERSION);
+    /* Require TLS 1.2+. A context without the floor is not used. */
+    if (SSL_CTX_set_min_proto_version(vws_ssl_ctx, TLS1_2_VERSION) != 1)
+    {
+        SSL_CTX_free(vws_ssl_ctx);
+        vws_ssl_ctx = NULL;
+        return;
+    }
+
+    /* No TLS compression. The library already defaults to this; it is
+     * stated here so that it does not depend on the library default. */
+    SSL_CTX_set_options(vws_ssl_ctx, SSL_OP_NO_COMPRESSION);
 
     /* Load system trust store */
     if (SSL_CTX_set_default_verify_paths(vws_ssl_ctx) != 1)
@@ -397,6 +406,16 @@ bool socket_connect(vws_socket* c, cstr host, int port, bool ssl, int timeout_ms
 
     if (ssl == true)
     {
+        // A TLS connect needs a host name: it is the server name sent in
+        // the hello and the name the certificate is checked against. An
+        // empty name can be neither, so it is refused here, before
+        // anything is allocated or connected.
+        if (host == NULL || host[0] == '\0')
+        {
+            vws.error(VE_RT, "TLS connect requires a host name");
+            return false;
+        }
+
 #if defined(__linux__) || defined(__bsd__) || defined(__sunos__)
         /* pthread_once: exactly one thread runs vws_ssl_init_do across
          * the entire process; all other concurrent first callers block
@@ -425,7 +444,15 @@ bool socket_connect(vws_socket* c, cstr host, int port, bool ssl, int timeout_ms
                 return false;
             }
 
-            SSL_CTX_set_min_proto_version(vws_ssl_ctx, TLS1_2_VERSION);
+            if (SSL_CTX_set_min_proto_version(vws_ssl_ctx, TLS1_2_VERSION) != 1)
+            {
+                SSL_CTX_free(vws_ssl_ctx);
+                vws_ssl_ctx = NULL;
+                vws.error(VE_SYS, "SSL_CTX_set_min_proto_version failed");
+                return false;
+            }
+
+            SSL_CTX_set_options(vws_ssl_ctx, SSL_OP_NO_COMPRESSION);
 
             if (SSL_CTX_set_default_verify_paths(vws_ssl_ctx) != 1)
             {
@@ -491,15 +518,28 @@ bool socket_connect(vws_socket* c, cstr host, int port, bool ssl, int timeout_ms
     {
         SSL_set_fd(c->ssl, c->sockfd);
 
-        /* SNI */
-        SSL_set_tlsext_host_name(c->ssl, host);
+        /* SNI. No handshake without it. Close first: closing the
+         * unfinished TLS object can report its own error (VE_WARN). */
+        if (SSL_set_tlsext_host_name(c->ssl, host) != 1)
+        {
+            vws_socket_close(c);
+            vws.error(VE_SYS, "Failed to set TLS server name");
+            return false;
+        }
 
         /* Hostname verification (OpenSSL 1.1.0+) */
         X509_VERIFY_PARAM *param = SSL_get0_param(c->ssl);
         #ifdef X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS
         X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
         #endif
-        X509_VERIFY_PARAM_set1_host(param, host, 0);
+
+        /* No handshake unless the name to check is in place. */
+        if (X509_VERIFY_PARAM_set1_host(param, host, 0) != 1)
+        {
+            vws_socket_close(c);
+            vws.error(VE_SYS, "Failed to set TLS host name check");
+            return false;
+        }
 
         int ret = SSL_connect(c->ssl);
 

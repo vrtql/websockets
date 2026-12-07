@@ -802,6 +802,273 @@ CTEST(socket_ssl, f_s2_reactor_sigpipe)
     vws_buffer_free(s.buffer);
 }
 
+//------------------------------------------------------------------------------
+// TLS client setup: the results of the setup calls are checked.
+//
+// socket_connect sets the server name sent in the hello (SNI, via SSL_ctrl)
+// and the host name the certificate is compared against
+// (X509_VERIFY_PARAM_set1_host) before the handshake. If either call fails,
+// the socket is closed, the error is set, and no handshake is started. A TLS
+// connect with a NULL or empty host is refused before anything is allocated.
+//
+// The wraps below pass every call through unless a cell arms them. An armed
+// wrap fails exactly one call and disarms itself. SSL_connect is counted, so
+// a cell can show that no handshake was started.
+//
+// The server side is bounded: every cell records its results, closes its
+// socket, and stops the util server before it asserts, so a failing cell
+// never leaves the server thread waiting.
+//------------------------------------------------------------------------------
+
+static atomic_int g_host_set_fail  = 0;   // 1 = fail the next set1_host call
+static atomic_int g_host_set_calls = 0;
+static atomic_int g_sni_fail       = 0;   // 1 = fail the next SNI call
+static atomic_int g_sni_calls      = 0;
+static atomic_int g_connect_calls  = 0;
+
+extern int __real_X509_VERIFY_PARAM_set1_host( X509_VERIFY_PARAM* p,
+                                               const char* name,
+                                               size_t len );
+
+int __wrap_X509_VERIFY_PARAM_set1_host( X509_VERIFY_PARAM* p,
+                                        const char* name,
+                                        size_t len )
+{
+    atomic_fetch_add(&g_host_set_calls, 1);
+
+    if (atomic_exchange(&g_host_set_fail, 0) == 1)
+    {
+        return 0;
+    }
+
+    return __real_X509_VERIFY_PARAM_set1_host(p, name, len);
+}
+
+extern long __real_SSL_ctrl(SSL* s, int cmd, long larg, void* parg);
+
+long __wrap_SSL_ctrl(SSL* s, int cmd, long larg, void* parg)
+{
+    if (cmd == SSL_CTRL_SET_TLSEXT_HOSTNAME)
+    {
+        atomic_fetch_add(&g_sni_calls, 1);
+
+        if (atomic_exchange(&g_sni_fail, 0) == 1)
+        {
+            return 0;
+        }
+    }
+
+    return __real_SSL_ctrl(s, cmd, larg, parg);
+}
+
+extern int __real_SSL_connect(SSL* s);
+
+int __wrap_SSL_connect(SSL* s)
+{
+    atomic_fetch_add(&g_connect_calls, 1);
+
+    return __real_SSL_connect(s);
+}
+
+// Make sure the process-global client ctx exists and trusts the D1 cert.
+static bool setup_trust_d1(tls_server* srv)
+{
+    if (vws_ssl_ctx == NULL)
+    {
+        vws_socket probe;
+        vws_socket_ctor(&probe);
+        probe.timeout = 1000;
+        vws_socket_connect(&probe, "localhost", srv->port, true);
+        vws_socket_close(&probe);
+        vws_buffer_free(probe.buffer);
+    }
+
+    if (vws_ssl_ctx == NULL)
+    {
+        return false;
+    }
+
+    ssl_test_reset_trust(vws_ssl_ctx);
+
+    return ssl_test_trust_localhost(vws_ssl_ctx);
+}
+
+// One TLS connect to the util server; records the result, the error and
+// the number of handshakes started, then closes the socket.
+typedef struct
+{
+    bool     ok;
+    uint64_t code;
+    char     text[128];
+    int      handshakes;
+} connect_result;
+
+static connect_result tls_connect_once(cstr host, int port)
+{
+    connect_result r;
+    memset(&r, 0, sizeof(r));
+
+    int before = atomic_load(&g_connect_calls);
+
+    vws_socket s;
+    vws_socket_ctor(&s);
+    s.timeout = 2000;
+
+    vws.clear_error();
+    r.ok   = vws_socket_connect(&s, host, port, true);
+    r.code = vws.e.code;
+    snprintf(r.text, sizeof(r.text), "%s",
+             (vws.e.text != NULL) ? vws.e.text : "");
+    r.handshakes = atomic_load(&g_connect_calls) - before;
+
+    vws_socket_close(&s);
+    vws_buffer_free(s.buffer);
+
+    return r;
+}
+
+static void record(cstr cell, cstr host, connect_result* r)
+{
+    fprintf( stderr,
+             "RECORD %s host=%s ok=%d code=%llu text=\"%s\" handshakes=%d\n",
+             cell,
+             host == NULL ? "NULL" : (host[0] == '\0' ? "\"\"" : host),
+             r->ok ? 1 : 0,
+             (unsigned long long)r->code,
+             r->text,
+             r->handshakes );
+}
+
+// The host-name call fails: the connect fails with its error, before the
+// handshake.
+CTEST(socket_ssl, connect_host_set_refused)
+{
+    tls_server srv;
+    ASSERT_TRUE(tls_server_start(&srv));
+
+    bool trusted = setup_trust_d1(&srv);
+
+    atomic_store(&g_host_set_fail, 1);
+    connect_result r = tls_connect_once("localhost", srv.port);
+    int armed_left   = atomic_exchange(&g_host_set_fail, 0);
+
+    tls_server_stop(&srv);
+    record("connect_host_set_refused", "localhost", &r);
+
+    ASSERT_TRUE(trusted);
+    ASSERT_EQUAL(0, armed_left);        // the wrap reached socket.c's call
+    ASSERT_FALSE(r.ok);
+    ASSERT_EQUAL(0, r.handshakes);
+    ASSERT_EQUAL(VE_SYS, (int)r.code);
+    ASSERT_STR("Failed to set TLS host name check", r.text);
+}
+
+// The server-name (SNI) call fails: the connect fails with its error, before
+// the handshake.
+CTEST(socket_ssl, connect_sni_set_refused)
+{
+    tls_server srv;
+    ASSERT_TRUE(tls_server_start(&srv));
+
+    bool trusted = setup_trust_d1(&srv);
+
+    atomic_store(&g_sni_fail, 1);
+    connect_result r = tls_connect_once("localhost", srv.port);
+    int armed_left   = atomic_exchange(&g_sni_fail, 0);
+
+    tls_server_stop(&srv);
+    record("connect_sni_set_refused", "localhost", &r);
+
+    ASSERT_TRUE(trusted);
+    ASSERT_EQUAL(0, armed_left);        // the wrap reached socket.c's call
+    ASSERT_FALSE(r.ok);
+    ASSERT_EQUAL(0, r.handshakes);
+    ASSERT_EQUAL(VE_SYS, (int)r.code);
+    ASSERT_STR("Failed to set TLS server name", r.text);
+}
+
+// A TLS connect with an empty or NULL host is refused before anything is
+// connected. The util server is up and D1 is trusted, so a connect that
+// got through would be a real connection.
+CTEST(socket_ssl, connect_empty_host)
+{
+    tls_server srv;
+    ASSERT_TRUE(tls_server_start(&srv));
+
+    bool trusted = setup_trust_d1(&srv);
+
+    connect_result e = tls_connect_once("", srv.port);
+    connect_result n = tls_connect_once(NULL, srv.port);
+
+    tls_server_stop(&srv);
+    record("connect_empty_host", "", &e);
+    record("connect_empty_host", NULL, &n);
+
+    ASSERT_TRUE(trusted);
+
+    ASSERT_FALSE(e.ok);
+    ASSERT_EQUAL(0, e.handshakes);
+    ASSERT_EQUAL(VE_RT, (int)e.code);
+    ASSERT_STR("TLS connect requires a host name", e.text);
+
+    ASSERT_FALSE(n.ok);
+    ASSERT_EQUAL(0, n.handshakes);
+    ASSERT_EQUAL(VE_RT, (int)n.code);
+    ASSERT_STR("TLS connect requires a host name", n.text);
+}
+
+// Control for the three cells above: with the wraps passing through, a
+// normal TLS connect succeeds, and each wrapped call is seen once.
+CTEST(socket_ssl, connect_wraps_pass_through)
+{
+    tls_server srv;
+    ASSERT_TRUE(tls_server_start(&srv));
+
+    bool trusted = setup_trust_d1(&srv);
+
+    int host_before = atomic_load(&g_host_set_calls);
+    int sni_before  = atomic_load(&g_sni_calls);
+
+    connect_result r = tls_connect_once("localhost", srv.port);
+
+    int host_seen = atomic_load(&g_host_set_calls) - host_before;
+    int sni_seen  = atomic_load(&g_sni_calls) - sni_before;
+
+    tls_server_stop(&srv);
+    record("connect_wraps_pass_through", "localhost", &r);
+
+    ASSERT_TRUE(trusted);
+    ASSERT_TRUE(r.ok);
+    ASSERT_TRUE(r.handshakes >= 1);
+    ASSERT_EQUAL(1, host_seen);
+    ASSERT_EQUAL(1, sni_seen);
+}
+
+// The client ctx states no compression and a TLS 1.2 floor.
+CTEST(socket_ssl, init_options)
+{
+    tls_server srv;
+    ASSERT_TRUE(tls_server_start(&srv));
+
+    bool trusted = setup_trust_d1(&srv);    // also makes the ctx
+
+    tls_server_stop(&srv);
+
+    ASSERT_TRUE(trusted);
+    ASSERT_TRUE(vws_ssl_ctx != NULL);
+
+    unsigned long opts = (unsigned long)SSL_CTX_get_options(vws_ssl_ctx);
+    long          minv = SSL_CTX_get_min_proto_version(vws_ssl_ctx);
+
+    fprintf( stderr,
+             "RECORD init_options no_compression=%d min_proto=0x%lx\n",
+             (opts & SSL_OP_NO_COMPRESSION) ? 1 : 0,
+             (unsigned long)minv );
+
+    ASSERT_TRUE((opts & SSL_OP_NO_COMPRESSION) != 0);
+    ASSERT_EQUAL(TLS1_2_VERSION, (int)minv);
+}
+
 int main(int argc, const char* argv[])
 {
     // SSL writes go via OpenSSL's socket BIO (write() w/o MSG_NOSIGNAL),
