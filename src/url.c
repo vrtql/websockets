@@ -112,6 +112,11 @@ get_part (const char* url, const char *format, int l) {
   return has? ret : NULL;
 }
 
+// url_parse: split url into its parts (url_data_t, freed with url_free).
+// Returns NULL when the scheme is not a known one, or when the scheme is not
+// followed by "://" (for example "ws:/", "ws:" or "mailto:x"). An empty host
+// ("ws://", "ws://:80/x") gives host "". User-info is taken only from the
+// authority, which ends at the first '/', '?' or '#'.
 url_data_t*
 url_parse (char* url) {
   url_data_t *data = (url_data_t *) calloc(1, sizeof(url_data_t));
@@ -133,6 +138,15 @@ url_parse (char* url) {
     free(data);
     return NULL;
   }
+  // The scheme must be followed by "://". Every offset below is taken as
+  // strlen(scheme) + 3, so a URL such as "ws:/", "ws:" or a bare "im" would
+  // start the scans past the end of the string. Such a URL is refused (NULL).
+  if (strncmp(tmp_url + strlen(protocol), "://", 3) != 0) {
+    free(protocol);
+    free(tmp_url);
+    free(data);
+    return NULL;
+  }
   // length of protocol plus ://
   const size_t protocol_len = strlen(protocol) + 3;
   data->protocol = protocol;
@@ -146,12 +160,15 @@ url_parse (char* url) {
   // "ws://host/path?to=a@b.com" misparsed the query's '@' as auth and mangled
   // host/path. Restrict the search to after "scheme://" (protocol_len, the same
   // offset get_part uses) and require it before the first path '/'. ssh scp-form
-  // "git@host:path" has no such '/', so slash==NULL keeps it working. Also
+  // "git@host:path" has no such '/', so its authority runs to the end. Also
   // NULL-check the get_part result BEFORE strlen -- get_part returns NULL on no
   // match, and the old code called strlen(data->auth) first (crash).
-  const char* at    = strchr(tmp_url + protocol_len, '@');
-  const char* slash = strchr(tmp_url + protocol_len, '/');
-  if (at != NULL && (slash == NULL || at < slash)) {
+  // The authority also ends at a '?' or '#': with no path, an '@' in the query
+  // or the fragment ("http://h?k=a@b") is not user-info.
+  const char* at        = strchr(tmp_url + protocol_len, '@');
+  const char* authority = tmp_url + protocol_len;
+  const char* auth_end  = authority + strcspn(authority, "/?#");
+  if (at != NULL && at < auth_end) {
     data->auth = get_part(tmp_url, "%[^@]", protocol_len);
     if (data->auth != NULL) auth_len = strlen(data->auth) + 1;
   }
@@ -180,6 +197,10 @@ url_parse (char* url) {
     url_free(data);
     return NULL;
   }
+  // An empty hostname, or one that starts with ':' ("ws://", "ws://:80/x"),
+  // matches nothing and sscanf stores nothing: start host as "" so it is
+  // always a terminated string.
+  host[0] = '\0';
   sscanf(tmp_hostname, "%[^:]", host);
   free(tmp_hostname);
   data->host = host;

@@ -29,13 +29,22 @@ extern void* __real_calloc(size_t, size_t);
 static int g_malloc_fail = 0;
 static int g_calloc_fail = 0;
 
+// When set, every block malloc returns is filled with 0xA5, so a byte the code
+// reads without having written it shows up as 0xA5 instead of a lucky 0.
+static int g_malloc_fill = 0;
+
 void* __wrap_malloc(size_t n)
 {
     if (g_malloc_fail && --g_malloc_fail == 0)
     {
         return NULL;
     }
-    return __real_malloc(n);
+    void* p = __real_malloc(n);
+    if (p != NULL && g_malloc_fill)
+    {
+        memset(p, 0xA5, n);
+    }
+    return p;
 }
 
 void* __wrap_calloc(size_t a, size_t b)
@@ -182,6 +191,108 @@ CTEST(url, parse_invalid_scheme)
     char href[] = "zzz://host/path";
     url_data_t* u = url_parse(href);
     ASSERT_NULL(u);
+}
+
+// A known scheme that is not followed by "://" is refused. Before, every offset
+// was strlen(scheme) + 3 whatever followed, so these inputs started the scans
+// past the end of the string.
+CTEST(url, parse_short_scheme_separator)
+{
+    const char* inputs[] = { "ws:/", "im", "ws:z//host", "ws", "ws:" };
+
+    for (size_t i = 0; i < sizeof(inputs) / sizeof(inputs[0]); i++)
+    {
+        char href[32];
+        snprintf(href, sizeof(href), "%s", inputs[i]);
+        url_data_t* u = url_parse(href);
+        if (u != NULL)
+        {
+            fprintf(stderr, "input [%s] parsed, expected NULL\n", inputs[i]);
+            url_free(u);
+        }
+        ASSERT_NULL(u);
+    }
+
+    // Control: the same scheme with "://" still parses.
+    char ok[] = "ws://h/p";
+    url_data_t* u = url_parse(ok);
+    ASSERT_NOT_NULL(u);
+    ASSERT_STR("h", u->host);
+    ASSERT_STR("/p", u->path);
+    url_free(u);
+}
+
+// An empty host ("ws://", "ws:///x", "ws://:80/x") gives host "". The host
+// buffer comes from malloc; with the 0xA5 fill an unwritten first byte shows
+// as 0xA5 (checked as a byte first, so a failure never prints an unterminated
+// string).
+CTEST(url, parse_empty_host)
+{
+    struct { const char* in; const char* port; const char* path; } cases[] = {
+        { "ws://",      NULL, "/"  },
+        { "ws:///x",    NULL, "/x" },
+        { "ws://:80/x", "80", "/x" },
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        char href[32];
+        snprintf(href, sizeof(href), "%s", cases[i].in);
+
+        g_malloc_fill = 1;
+        url_data_t* u = url_parse(href);
+        g_malloc_fill = 0;
+
+        ASSERT_NOT_NULL(u);
+        ASSERT_NOT_NULL(u->host);
+        ASSERT_EQUAL(0, (int)(unsigned char)u->host[0]);
+        ASSERT_STR("", u->host);
+        if (cases[i].port == NULL)
+        {
+            ASSERT_NULL(u->port);
+        }
+        else
+        {
+            ASSERT_STR(cases[i].port, u->port);
+        }
+        ASSERT_STR(cases[i].path, u->path);
+        url_free(u);
+    }
+}
+
+// User-info is taken only from the authority, which ends at the first '/',
+// '?' or '#'. With no path, an '@' in the query or the fragment is not
+// user-info and does not move the host.
+CTEST(url, parse_at_in_query_no_path)
+{
+    char q[] = "http://api.host?key=a@b";
+    url_data_t* u = url_parse(q);
+    ASSERT_NOT_NULL(u);
+    ASSERT_NULL(u->auth);
+    ASSERT_NOT_NULL(u->host);
+    ASSERT_TRUE(strcmp(u->host, "b") != 0);
+    url_free(u);
+
+    char f[] = "http://h#a@b";
+    u = url_parse(f);
+    ASSERT_NOT_NULL(u);
+    ASSERT_NULL(u->auth);
+    url_free(u);
+
+    // User-info before a query, with no path, is still taken.
+    char uq[] = "http://u@h?x=a@b";
+    u = url_parse(uq);
+    ASSERT_NOT_NULL(u);
+    ASSERT_STR("u", u->auth);
+    url_free(u);
+
+    // User-info before a path, with an '@' in the query, is still taken.
+    char up[] = "http://u@h/p?x=a@b";
+    u = url_parse(up);
+    ASSERT_NOT_NULL(u);
+    ASSERT_STR("u", u->auth);
+    ASSERT_STR("h", u->host);
+    url_free(u);
 }
 
 CTEST(url, get_hostname_ssh)
