@@ -56,7 +56,12 @@ typedef enum
     CNX_SSL_INIT = (1 << 3),
 
     /** The connection is in server mode. */
-    CNX_SERVER = (1 << 4)
+    CNX_SERVER = (1 << 4),
+
+    /** The connection is closing because a frame announced a payload larger
+        than the connection's max_frame_size. Set together with CNX_CLOSING;
+        the close code for it is 1009 (Message Too Big). */
+    CNX_TOO_BIG = (1 << 5)
 
 } cnx_flags_t;
 
@@ -436,6 +441,14 @@ typedef struct vws_cnx
          VWS_MAX_MESSAGE_FRAMES (never unlimited). Default
          VWS_MAX_MESSAGE_FRAMES; settable at run time, like max_message_size. */
     size_t max_message_frames;
+
+    /**< Maximum payload bytes of one inbound frame. A frame whose header
+         announces more is refused from the header, before its payload is
+         buffered: the connection is flagged CNX_TOO_BIG and CNX_CLOSING and
+         the close code is 1009 (Message Too Big). 0 = the default, the
+         built-in 64 MiB frame cap; a value above that cap has no effect.
+         Settable at run time, like max_message_size. */
+    size_t max_frame_size;
 
 } vws_cnx;
 

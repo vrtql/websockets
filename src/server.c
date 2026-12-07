@@ -3013,6 +3013,11 @@ void svr_client_data_in(vws_svr_data* m, void* x)
     vws_svr_data_free(m);
 }
 
+// Fixed charge, in bytes, that each write waiting in a connection's write
+// queue counts against write_queue_cap on top of its unsent bytes (see
+// svr_client_data_out).
+#define VWS_SVR_WRITE_CHARGE ((size_t)512)
+
 void svr_client_data_out(vws_svr_data* data, void* x)
 {
     if (data->size == 0)
@@ -3047,7 +3052,8 @@ void svr_client_data_out(vws_svr_data* data, void* x)
         return;
     }
 
-    uv_stream_t* handle = ((vws_svr_cnx*)ptr)->handle;
+    vws_svr_cnx* cnx    = (vws_svr_cnx*)ptr;
+    uv_stream_t* handle = cnx->handle;
 
     // If the connection is already being torn down (a prior shed, or a normal
     // close in flight), drop this message: uv_write on a closing handle is
@@ -3083,12 +3089,20 @@ void svr_client_data_out(vws_svr_data* data, void* x)
 
     size_t queued = uv_stream_get_write_queue_size(handle);
 
-    if (queued + data->size > cap)
+    // Each write waiting in the queue is held in memory with its own
+    // bookkeeping, whatever its size, so it counts a fixed charge on top of
+    // its bytes. Only writes that libuv could not send at once are counted
+    // (see the end of this function). The write being added is charged once
+    // it is queued: with nothing queued the test is on the bytes alone, which
+    // keeps the floor above (one max-size message is never shed).
+    size_t held = queued + cnx->writes_pending * VWS_SVR_WRITE_CHARGE;
+
+    if (held + data->size > cap)
     {
         vws.error(VE_RT,
                   "svr_client_data_out(): write-queue cap exceeded "
-                  "(%zu queued + %zu > %zu cap) -- shedding cid",
-                  queued, data->size, cap);
+                  "(%zu queued in %zu writes + %zu > %zu cap) -- shedding cid",
+                  queued, cnx->writes_pending, data->size, cap);
 
         vws_svr_data_free(data);
 
@@ -3099,7 +3113,7 @@ void svr_client_data_out(vws_svr_data* data, void* x)
         // under a flood the response queue is full, so enqueuing a close from
         // the loop thread would block in queue_push while the producer also
         // blocks pushing -> hang. Direct uv_close has no queue round-trip.
-        vws_tcp_svr_uv_close(data->server, (uv_handle_t*)handle);
+        vws_tcp_svr_uv_close(cnx->server, (uv_handle_t*)handle);
 
         return;
     }
@@ -3107,6 +3121,9 @@ void svr_client_data_out(vws_svr_data* data, void* x)
     uv_buf_t buf    = uv_buf_init(data->data, data->size);
     uv_write_t* req = (uv_write_t*)vws.malloc(sizeof(uv_write_t));
     req->data       = data;
+
+    // Set below, and only if this write stays in the queue
+    vws_clear_flag(&data->flags, VWS_SVR_STATE_WRITE_QUEUED);
 
     // Write out to libuv
     if (uv_write(req, handle, &buf, 1, svr_on_write_complete) != 0)
@@ -3124,6 +3141,24 @@ void svr_client_data_out(vws_svr_data* data, void* x)
         {
             vws_tcp_svr_uv_close(server, (uv_handle_t*)handle);
         }
+
+        return;
+    }
+
+    // libuv has the write: svr_on_write_complete() runs for it exactly once
+    // (sent, failed or cancelled at close), on a later pass of the loop.
+    //
+    // With an empty write queue libuv sends the bytes inside uv_write(). If
+    // the peer took all of them the queue is empty again here: the write is
+    // done, only its callback is still to come, and it is not counted. So a
+    // long run of writes to a peer that keeps reading adds no charge, however
+    // many of them one pass of the loop hands over. If bytes are left, this
+    // write is in the queue, behind any earlier ones: it is counted and
+    // flagged, and svr_on_write_complete() counts it down by the flag.
+    if (uv_stream_get_write_queue_size(handle) > 0)
+    {
+        vws_set_flag(&data->flags, VWS_SVR_STATE_WRITE_QUEUED);
+        cnx->writes_pending++;
     }
 }
 
@@ -3145,6 +3180,9 @@ vws_svr_cnx* svr_cnx_new(vws_tcp_svr* s, uv_stream_t* handle)
     cnx->http_phase    = VWS_HTTP_PHASE_HEADERS;
     cnx->http_open     = 0;
     cnx->http_clock_ms = vws_now_ms();
+
+    // No write is pending
+    cnx->writes_pending = 0;
 
     vws_cid_clear(&cnx->cid);
 
@@ -3455,12 +3493,26 @@ void svr_on_write_complete(uv_write_t* req, int status)
     // if teardown is already underway. Resolve the handle by cid -- the cnx may
     // have been shed between the write and this callback, in which case the pool
     // lookup misses and there is simply nothing to close.
-    if (vws_is_flag(&data->flags, VWS_SVR_STATE_CLOSE_AFTER_WRITE))
+    //
+    // The same lookup counts a queued write down. Every write that uv_write()
+    // accepted ends here once, whatever the status, and the ones that were
+    // counted carry VWS_SVR_STATE_WRITE_QUEUED, so writes_pending is the
+    // number of writes still in the stream's write queue. On a miss the
+    // connection is gone and there is no count to keep.
+    uintptr_t ptr = address_pool_get(data->server->cpool, data->cid.key);
+
+    if (ptr != 0)
     {
-        uintptr_t ptr = address_pool_get(data->server->cpool, data->cid.key);
-        if (ptr != 0)
+        vws_svr_cnx* cnx = (vws_svr_cnx*)ptr;
+
+        if (vws_is_flag(&data->flags, VWS_SVR_STATE_WRITE_QUEUED) &&
+            cnx->writes_pending > 0)
         {
-            vws_svr_cnx* cnx = (vws_svr_cnx*)ptr;
+            cnx->writes_pending--;
+        }
+
+        if (vws_is_flag(&data->flags, VWS_SVR_STATE_CLOSE_AFTER_WRITE))
+        {
             vws_tcp_svr_uv_close(data->server, (uv_handle_t*)cnx->handle);
         }
     }
@@ -4062,6 +4114,32 @@ static void ws_svr_process_input(vws_svr_cnx* cnx)
     vws_svr* server = (vws_svr*)cnx->server;
     vws_cnx* c      = (vws_cnx*)cnx->data;
 
+    // Message and frame limits for this pass. While the cid has UNAUTH the
+    // server's unauth_max_* values apply where they are set (0 = not set);
+    // otherwise the connection has the server's max_message_size and no frame
+    // limit of its own. Set here, on every pass, because both the read
+    // callback and the resume of paused reads come through this function, and
+    // the flag is cleared on this thread: the limits lift on the first pass
+    // after it.
+    c->max_message_size = cnx->server->max_message_size;
+    c->max_frame_size   = 0;
+
+    if (vws_is_flag(&cnx->cid.flags, VWS_SVR_STATE_UNAUTH))
+    {
+        size_t message_limit = cnx->server->unauth_max_message_size;
+        size_t frame_limit   = cnx->server->unauth_max_frame_size;
+
+        if (message_limit != 0 && message_limit < c->max_message_size)
+        {
+            c->max_message_size = message_limit;
+        }
+
+        if (frame_limit != 0)
+        {
+            c->max_frame_size = frame_limit;
+        }
+    }
+
     // If we are in HTTP mode
     if (cnx->upgraded == false)
     {
@@ -4349,8 +4427,25 @@ static void ws_svr_process_input(vws_svr_cnx* cnx)
     // the whole server (the reason the sweep and the force-close path close
     // directly). The funnel is idempotent (uv_is_closing guard), so a second
     // close of the same handle is a harmless no-op.
+    //
+    // One case does send a close frame: a frame over the connection's own
+    // max_frame_size (CNX_TOO_BIG). It gets the same 1009 last reply as a
+    // message over max_message_size, written through the server and closed
+    // once it is on the wire. Every other frame error is closed directly.
     if (rc < 0)
     {
+        if (vws_is_flag(&c->flags, CNX_TOO_BIG))
+        {
+            vws_buffer* buffer = svr_reply_close(WS_CLOSE_TOO_BIG);
+            vws_svr_data* response =
+                vws_svr_data_new(cnx->server, cnx->cid, &buffer);
+            vws_buffer_free(buffer);
+
+            svr_cnx_reply_and_close(cnx, response);
+
+            return;
+        }
+
         vws_tcp_svr_uv_close(cnx->server, (uv_handle_t*)cnx->handle);
         return;
     }

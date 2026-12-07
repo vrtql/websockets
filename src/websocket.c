@@ -929,8 +929,20 @@ vws_buffer* vws_serialize(vws_frame* f)
 #define VWS_MAX_FRAME_SIZE (64u * 1024u * 1024u)   // 64 MiB
 
 
-fs_t vws_deserialize(ucstr data, size_t size, vws_frame* f, size_t* consumed)
+// Frame parser behind vws_deserialize(). limit is the largest payload accepted
+// (never above VWS_MAX_FRAME_SIZE). *over_limit is set to true when the result
+// is FRAME_ERROR because the announced payload is larger than limit, and to
+// false for every other result, so a caller can tell a frame that is too large
+// from a malformed one.
+static fs_t ws_deserialize_limited( ucstr data,
+                                    size_t size,
+                                    vws_frame* f,
+                                    size_t* consumed,
+                                    size_t limit,
+                                    bool* over_limit )
 {
+    *over_limit = false;
+
     // Check if the data contains the minimum required frame header bytes
     if (size < 2)
     {
@@ -1017,10 +1029,12 @@ fs_t vws_deserialize(ucstr data, size_t size, vws_frame* f, size_t* consumed)
     // Check if the frame has masking key and payload data
     if (f->mask)
     {
-        // C-WS-2: reject an over-cap (or overflow-inducing) peer length as
-        // malformed BEFORE any size math or malloc.
-        if (f->size > VWS_MAX_FRAME_SIZE)
+        // C-WS-2: reject an over-cap (or overflow-inducing) peer length
+        // BEFORE any size math or malloc.
+        if (f->size > limit)
         {
+            *over_limit = true;
+
             return FRAME_ERROR;
         }
 
@@ -1054,8 +1068,10 @@ fs_t vws_deserialize(ucstr data, size_t size, vws_frame* f, size_t* consumed)
     else
     {
         // C-WS-2: same overflow-safe cap on the unmasked path.
-        if (f->size > VWS_MAX_FRAME_SIZE)
+        if (f->size > limit)
         {
+            *over_limit = true;
+
             return FRAME_ERROR;
         }
 
@@ -1091,6 +1107,14 @@ fs_t vws_deserialize(ucstr data, size_t size, vws_frame* f, size_t* consumed)
     *consumed = required_bytes;
 
     return FRAME_COMPLETE;
+}
+
+fs_t vws_deserialize(ucstr data, size_t size, vws_frame* f, size_t* consumed)
+{
+    bool over_limit = false;
+
+    return ws_deserialize_limited( data, size, f, consumed,
+                                   (size_t)VWS_MAX_FRAME_SIZE, &over_limit );
 }
 
 //------------------------------------------------------------------------------
@@ -1372,10 +1396,28 @@ ssize_t vws_cnx_ingress(vws_cnx* c)
             vws_trace_unlock();
         }
 
-        fs_t rc = vws_deserialize(b->data, b->size, frame, &consumed);
+        // The connection's own frame limit applies when it is set and below
+        // the built-in cap; otherwise the built-in cap is the limit.
+        size_t limit   = (size_t)VWS_MAX_FRAME_SIZE;
+        bool cnx_limit = false;
+
+        if (c->max_frame_size != 0 && c->max_frame_size < limit)
+        {
+            limit     = c->max_frame_size;
+            cnx_limit = true;
+        }
+
+        bool over_limit = false;
+        fs_t rc = ws_deserialize_limited( b->data, b->size, frame, &consumed,
+                                          limit, &over_limit );
 
         if (rc == FRAME_ERROR)
         {
+            // A frame over the connection's own limit is not malformed: it is
+            // flagged CNX_TOO_BIG and its close code is 1009. A frame over the
+            // built-in cap, and any malformed frame, keeps 1002.
+            bool too_big = (over_limit == true && cnx_limit == true);
+
             // [F1] A malformed frame must fail the connection, NOT be retried:
             // the offending bytes are never drained, and socket_wait_for_frame
             // treats a 0 return as "keep reading", so it would re-parse the same
@@ -1385,9 +1427,15 @@ ssize_t vws_cnx_ingress(vws_cnx* c)
             // INCOMPLETE 0 return below.
             vws_frame_free(frame);
 
+            if (too_big == true)
+            {
+                vws_set_flag(&c->flags, CNX_TOO_BIG);
+            }
+
             vws_set_flag(&c->flags, CNX_CLOSING);
 
-            int16_t code       = htons(WS_CLOSE_PROTOCOL_ERROR);
+            int16_t code       = htons( too_big ? WS_CLOSE_TOO_BIG
+                                                : WS_CLOSE_PROTOCOL_ERROR );
             vws_buffer* binary =
                 vws_serialize(vws_frame_new((ucstr)&code, sizeof(code),
                                             CLOSE_FRAME));

@@ -836,7 +836,7 @@ if(BUILD_SERVER)
   add_dependencies(test_svr_pipeline static_test_lib static_lib)
 
   # Connection clocks + connection limit: real ws
-  # servers on loopback, raw TCP clients, alarm(120) self-bound. #includes
+  # servers on loopback, raw TCP clients, alarm(240) self-bound. #includes
   # server.c (helpers + cnx state). Built with -DVWS_P1_ON_A on commit A only
   # (leaves out T11/C5, which call commit-B helpers).
   add_executable(test_svr_limits test_svr_limits.c)
@@ -846,6 +846,18 @@ if(BUILD_SERVER)
     static_test_lib static_lib ${OS_LIBS} -lm -lpthread)
   add_test(NAME test_svr_limits COMMAND test_svr_limits)
   add_dependencies(test_svr_limits static_test_lib static_lib)
+
+  # The count of writes a server connection has with libuv (writes_pending):
+  # back to 0 when every write completed; no write entry left when the peer
+  # drops the connection or the server closes it with writes queued. Names
+  # vws_svr_cnx.writes_pending, so it is kept out of test_svr_limits.
+  add_executable(test_svr_writecharge test_svr_writecharge.c)
+  target_include_directories(test_svr_writecharge PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/.. ${PREFIX}/include)
+  target_link_libraries(test_svr_writecharge PRIVATE
+    static_test_lib static_lib ${OS_LIBS} -lm -lpthread)
+  add_test(NAME test_svr_writecharge COMMAND test_svr_writecharge)
+  add_dependencies(test_svr_writecharge static_test_lib static_lib)
 endif()
 
 # client/server test programs

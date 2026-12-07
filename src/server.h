@@ -301,7 +301,13 @@ typedef enum
     // HTTP request handler has returned: every reply the handler queued is
     // ahead of it. The loop thread writes nothing for it; it counts the
     // request as answered (vws_svr_cnx.http_open) and frees the block.
-    VWS_SVR_STATE_HTTP_DONE = (1 << 21)
+    VWS_SVR_STATE_HTTP_DONE = (1 << 21),
+
+    // Set by the loop thread on a written vws_svr_data that libuv could not
+    // send at once: the write is in the stream's write queue and is counted
+    // in vws_svr_cnx.writes_pending until its completion callback runs. A
+    // write that was sent in full when it was handed over never has it.
+    VWS_SVR_STATE_WRITE_QUEUED = (1 << 22)
 } vws_svr_state_flags_t;
 
 /** Connection ID. This is the index within the address pool that the
@@ -525,6 +531,13 @@ typedef struct vws_svr_cnx
     uint32_t       http_open;
     uint64_t       http_clock_ms;
 
+    /**< Writes for this connection that libuv could not send at once and
+     * still holds in the stream's write queue (loop thread only). Each one
+     * counts a fixed charge against write_queue_cap on top of its bytes. A
+     * write that was sent in full when it was handed over is never counted,
+     * although its completion callback also runs later. */
+    size_t         writes_pending;
+
 } vws_svr_cnx;
 
 /**
@@ -694,7 +707,12 @@ typedef struct vws_tcp_svr
     /**< Per-connection OUTBOUND write-queue byte cap.
      * When libuv's queued-but-unsent write bytes for a connection would exceed
      * this, the connection is SHED (force-closed) instead of growing the write
-     * heap unbounded (the slow-consumer -> OOM killer). 0 => the built-in
+     * heap unbounded (the slow-consumer -> OOM killer). Each write that is
+     * waiting in the queue counts as its unsent bytes plus a fixed 512 bytes,
+     * so the cap bounds the memory held for the queue whatever the size of
+     * the individual writes. A write that is sent in full at once is not in
+     * the queue and counts nothing, however many are written in a row to a
+     * peer that keeps reading. 0 => the built-in
      * default (2 x VWS_MAX_MESSAGE_SIZE). The effective cap is floored at
      * 1 x VWS_MAX_MESSAGE_SIZE so a single legitimate max-size message can
      * never be false-shed. Configurable by the app (broker sets from config). */
@@ -872,8 +890,12 @@ typedef struct vws_tcp_svr
      * connection remains. NULL (the plain TCP server): nothing is timed. */
     bool (*on_limit_sweep)(struct vws_tcp_svr* s, uint64_t now);
 
-    /**< Largest message and largest frame accepted before login. 0 = no
-     * separate limit before login (reserved). */
+    /**< Largest message and largest frame accepted from a connection while
+     * its cid has VWS_SVR_STATE_UNAUTH (before login). Applied per read: the
+     * limits lift when the flag is cleared. A frame or message over the limit
+     * gets a 1009 (Message Too Big) close. 0 = no separate limit before
+     * login. The message limit never raises max_message_size; a frame limit
+     * above the built-in 64 MiB frame cap has no effect. */
     size_t unauth_max_message_size;
     size_t unauth_max_frame_size;
 } vws_tcp_svr;
