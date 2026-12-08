@@ -31,6 +31,15 @@
 //        are charged and the link is shed (EOF).
 //   F10  F8's pass, then 150000 more writes in the very next pass (one turn
 //        exactly), the peer reading: none is charged, nothing is shed.
+//   F11  F8's stall, then 1 MiB frames until the shed, then 100 PONG writes to
+//        the closing cid, in one pass, data_lost_cb set: 101 calls, the shed
+//        frame and the 100 after it, all for the client's cid.
+//   F12  the same pass with no data_lost_cb: no crash, the link ends.
+//   F13  a client that never reads sends PINGs until the shed, cap 1: the
+//        PONGs the library made are never given to data_lost_cb (0 calls).
+//   F14  a PING built as the peer sweep builds it, to a cid no longer in the
+//        pool: through svr_lib_reply_out 0 calls; the same frame through
+//        on_data_out 1 call (the control). Left out with -DWC_NO_LIB_REPLY.
 //
 // F8-F10 stall: cap 1 (floored to 64 MiB), receive buffer 4096; unmasked
 // BINARY frames of 65536 bytes until the stream's write queue is not empty,
@@ -39,7 +48,8 @@
 // F4b/F4c pile-up: receive buffer 4096 set before connect, PINGs in blocks of
 // 1000, stop at the first writes_pending > 0, bound 60000 PINGs.
 //
-// Suites: wc_count (F4a), wc_close (F4b, F4c, F4d) and wc_burst (F7-F10), so
+// Suites: wc_count (F4a), wc_close (F4b, F4c, F4d), wc_burst (F7-F10) and
+// wc_lost (F11-F14), so
 // the close legs can run alone under valgrind: test_svr_writecharge wc_close.
 //
 // Every cell prints one line "CELL <id> PASS|FAIL ...", then ASSERTs.
@@ -1697,6 +1707,466 @@ CTEST(wc_burst, F10_one_turn_exactly_not_charged)
     ASSERT_TRUE(a6);
     ASSERT_TRUE(in_time);
 }
+#endif
+
+//------------------------------------------------------------------------------
+// F11-F14: writes that are not made reach data_lost_cb (host frames only)
+//------------------------------------------------------------------------------
+
+#define LOST_PAYLOAD (1024 * 1024)
+#define LOST_WIRE    (10 + LOST_PAYLOAD)
+#define LOST_BOUND   80
+#define LOST_AFTER   100
+
+// The test's data_lost_cb: counts the calls and the bytes, notes any cid that
+// is not g_lost_cid, frees the data (it owns it).
+static atomic_uint   g_lost_calls;
+static atomic_size_t g_lost_bytes;
+static atomic_uint   g_lost_other_cid;
+static int64_t       g_lost_cid;
+
+static void lost_hook(vws_svr_data* data, void* x)
+{
+    (void)x;
+    atomic_fetch_add(&g_lost_calls, 1);
+    atomic_fetch_add(&g_lost_bytes, data->size);
+
+    if (data->cid.key != g_lost_cid)
+    {
+        atomic_fetch_add(&g_lost_other_cid, 1);
+    }
+
+    vws_svr_data_free(data);
+}
+
+static void lost_reset(int64_t cid)
+{
+    atomic_store(&g_lost_calls, 0);
+    atomic_store(&g_lost_bytes, 0);
+    atomic_store(&g_lost_other_cid, 0);
+    g_lost_cid = cid;
+}
+
+// Read and discard until the peer ends the connection (recv 0 or
+// ECONNRESET) or the deadline passes. True when it ended.
+static bool cli_ends(int fd, uint64_t deadline)
+{
+    char buf[65536];
+
+    while (true)
+    {
+        uint64_t n = now_ms();
+
+        if (n >= deadline)
+        {
+            return false;
+        }
+
+        struct pollfd p = { fd, POLLIN, 0 };
+
+        if (poll(&p, 1, (int)(deadline - n)) <= 0)
+        {
+            continue;
+        }
+
+        ssize_t r = recv(fd, buf, sizeof(buf), 0);
+
+        if (r == 0 || (r < 0 && errno == ECONNRESET))
+        {
+            return true;
+        }
+    }
+}
+
+typedef struct
+{
+    vws_cid_t cid;
+    int       k;            // frames of the stall, -1 = no stall
+    int       frames;       // 1 MiB frames to the shed, -1 = no shed
+    bool      in_pool;      // after the shed: cid still in the pool
+    bool      closing;      // after the shed: its handle closing
+    unsigned  calls_shed;   // hook calls right after the shed frame
+    unsigned  calls_end;    // hook calls after the LOST_AFTER writes
+} lost_run;
+
+// F11, F12: in one pass, the stall, then 1 MiB frames through on_data_out
+// until a write leaves the handle closing (the shed, bound LOST_BOUND), then
+// LOST_AFTER PONG writes to the same cid.
+static void job_lost(vws_tcp_svr* s, void* arg)
+{
+    lost_run* j = (lost_run*)arg;
+
+    j->frames = -1;
+    j->k      = stall(s, j->cid);
+
+    if (j->k < 0)
+    {
+        return;
+    }
+
+    uintptr_t    ptr = address_pool_get(s->cpool, j->cid.key);
+    uv_handle_t* h   = (uv_handle_t*)((vws_svr_cnx*)ptr)->handle;
+
+    static unsigned char frame[LOST_WIRE];
+
+    frame[0] = 0x82;
+    frame[1] = 0x7F;
+
+    for (int i = 0; i < 8; i++)
+    {
+        frame[2 + i] = (unsigned char)((uint64_t)LOST_PAYLOAD >>
+                                       (8 * (7 - i)));
+    }
+
+    memset(frame + 10, 'l', LOST_PAYLOAD);
+
+    for (int i = 1; i <= LOST_BOUND; i++)
+    {
+        vws_buffer* buf = vws_buffer_new();
+        vws_buffer_append(buf, (ucstr)frame, LOST_WIRE);
+        s->on_data_out(vws_svr_data_new(s, j->cid, &buf), NULL);
+        vws_buffer_free(buf);
+
+        if (uv_is_closing(h))
+        {
+            j->frames = i;
+            break;
+        }
+    }
+
+    if (j->frames < 0)
+    {
+        return;
+    }
+
+    j->calls_shed = atomic_load(&g_lost_calls);
+    j->in_pool    = address_pool_get(s->cpool, j->cid.key) != 0;
+    j->closing    = uv_is_closing(h);
+
+    for (int i = 0; i < LOST_AFTER; i++)
+    {
+        static const unsigned char pong[2] = { 0x8A, 0x00 };
+        vws_buffer* buf = vws_buffer_new();
+        vws_buffer_append(buf, (ucstr)pong, 2);
+        s->on_data_out(vws_svr_data_new(s, j->cid, &buf), NULL);
+        vws_buffer_free(buf);
+    }
+
+    j->calls_end = atomic_load(&g_lost_calls);
+}
+
+// F11: the frame that trips the cap and the LOST_AFTER writes that follow it
+// to the closing cid reach data_lost_cb: 1 + LOST_AFTER calls, LOST_WIRE +
+// 2 * LOST_AFTER bytes, all for the client's cid; right after the shed the
+// cid is still in the pool with its handle closing (not the pool-miss arm).
+// RED before the fix: 0 calls.
+CTEST(wc_lost, F11_frames_not_written_at_shed_reach_data_lost_cb)
+{
+    uint64_t cell_end = now_ms() + 30000;
+
+    tsrv      t;
+    int       fd  = -1;
+    vws_cid_t cid;
+    memset(&cid, 0, sizeof(cid));
+    bool      set = stall_setup(&t, &fd, &cid);
+
+    lost_reset(cid.key);
+
+    if (set)
+    {
+        t.tcp->data_lost_cb = lost_hook;
+    }
+
+    lost_run j;
+    memset(&j, 0, sizeof(j));
+    j.cid    = cid;
+    j.k      = -1;
+    j.frames = -1;
+
+    bool ran = set && on_loop(&t, job_lost, &j);
+
+    if (ran && j.k < 0)
+    {
+        fprintf(stderr, "F11: no stall in %d frames\n", STALL_BOUND);
+    }
+
+    if (ran && j.k > 0 && j.frames < 0)
+    {
+        fprintf(stderr, "F11: no shed in %d frames\n", LOST_BOUND);
+    }
+
+    bool   shed  = ran && j.frames > 0;
+    bool   ended = set && cli_ends(fd, now_ms() + 5000);
+    bool   zero  = set && wait_conns(&t, 0, 5000);
+
+    unsigned calls = atomic_load(&g_lost_calls);
+    size_t   bytes = atomic_load(&g_lost_bytes);
+    unsigned other = atomic_load(&g_lost_other_cid);
+
+    bool a1 = shed && j.in_pool && j.closing;
+    bool a2 = calls == 1 + LOST_AFTER && j.calls_end == calls;
+    bool a3 = bytes == (size_t)LOST_WIRE + 2 * LOST_AFTER;
+    bool a4 = other == 0;
+
+    bool in_time = now_ms() <= cell_end;
+    bool pass    = a1 && a2 && a3 && a4 && ended && zero && in_time;
+
+    cell("F11", pass, "K=%d frames_to_shed=%d in_pool=%d closing=%d "
+         "calls=%u (want %d, at shed %u) bytes=%zu (want %zu) other_cid=%u "
+         "ended=%d conns_0=%d in_30s=%d", j.k, j.frames, j.in_pool,
+         j.closing, calls, 1 + LOST_AFTER, j.calls_shed, bytes,
+         (size_t)LOST_WIRE + 2 * LOST_AFTER, other, ended, zero, in_time);
+
+    if (fd >= 0)
+    {
+        close(fd);
+    }
+
+    if (t.tcp != NULL)
+    {
+        srv_stop(&t);
+    }
+
+    ASSERT_TRUE(set);
+    ASSERT_TRUE(a1);
+    ASSERT_TRUE(a2);
+    ASSERT_TRUE(a3);
+    ASSERT_TRUE(a4);
+    ASSERT_TRUE(ended);
+    ASSERT_TRUE(zero);
+    ASSERT_TRUE(in_time);
+}
+
+// F12 guard: the same job with no data_lost_cb: no crash, the connection
+// ends for the client, connections 0 (every frame freed by the library).
+CTEST(wc_lost, F12_no_callback_set)
+{
+    uint64_t cell_end = now_ms() + 30000;
+
+    tsrv      t;
+    int       fd  = -1;
+    vws_cid_t cid;
+    memset(&cid, 0, sizeof(cid));
+    bool      set = stall_setup(&t, &fd, &cid);
+
+    lost_reset(cid.key);
+
+    lost_run j;
+    memset(&j, 0, sizeof(j));
+    j.cid    = cid;
+    j.k      = -1;
+    j.frames = -1;
+
+    bool ran   = set && on_loop(&t, job_lost, &j);
+    bool shed  = ran && j.frames > 0;
+    bool ended = set && cli_ends(fd, now_ms() + 5000);
+    bool zero  = set && wait_conns(&t, 0, 5000);
+
+    bool in_time = now_ms() <= cell_end;
+    bool pass    = shed && ended && zero && in_time;
+
+    cell("F12", pass, "K=%d frames_to_shed=%d ended=%d conns_0=%d in_30s=%d",
+         j.k, j.frames, ended, zero, in_time);
+
+    if (fd >= 0)
+    {
+        close(fd);
+    }
+
+    if (t.tcp != NULL)
+    {
+        srv_stop(&t);
+    }
+
+    ASSERT_TRUE(set);
+    ASSERT_TRUE(shed);
+    ASSERT_TRUE(ended);
+    ASSERT_TRUE(zero);
+    ASSERT_TRUE(in_time);
+}
+
+// F13: a frame the library made itself is not host data. A client that never
+// reads sends PINGs (up to 400000, blocks of 1000) until the send fails; the
+// PONGs are made by the server's read path, one trips the cap and the rest of
+// that read go to a closing cid. data_lost_cb is never called; the shed
+// happened (fewer than 250000 PINGs sent, the connection ends, connections 0).
+// Red when a frame the library made is handed to data_lost_cb (hook calls >= 1).
+// On plain main it is green as well: a frame that tripped the cap or met a
+// closing cid was freed with no hook call at all.
+CTEST(wc_lost, F13_library_frame_not_host_data)
+{
+    uint64_t cell_end = now_ms() + 60000;
+
+    tsrv t;
+    g_cap = 1;
+    bool started = srv_start(&t);
+    g_cap = 0;
+
+    int fd = -1;
+
+    if (started)
+    {
+        t.tcp->data_lost_cb = lost_hook;
+        fd = ws_raw_open_rcvbuf(t.port, 4096);
+    }
+
+    bool set = started && fd >= 0;
+
+    cnx_view v;
+    memset(&v, 0, sizeof(v));
+
+    for (int i = 0; set && i < 100; i++)
+    {
+        if (on_loop(&t, job_view, &v) && v.found)
+        {
+            break;
+        }
+
+        vws_msleep(10);
+    }
+
+    lost_reset(v.cid.key);
+
+    size_t sent  = set ? ws_send_pings(fd, 400000, 1000) : 0;
+    bool   ended = set && cli_ends(fd, now_ms() + 5000);
+    bool   zero  = set && wait_conns(&t, 0, 5000);
+
+    unsigned calls = atomic_load(&g_lost_calls);
+
+    bool in_time = now_ms() <= cell_end;
+    bool pass    = set && v.found && calls == 0 && sent < 250000 && ended &&
+                   zero && in_time;
+
+    cell("F13", pass, "pings_sent=%zu/400000 (limit <250000) calls=%u "
+         "(want 0) bytes=%zu ended=%d conns_0=%d in_60s=%d", sent, calls,
+         atomic_load(&g_lost_bytes), ended, zero, in_time);
+
+    if (fd >= 0)
+    {
+        close(fd);
+    }
+
+    if (t.tcp != NULL)
+    {
+        srv_stop(&t);
+    }
+
+    ASSERT_TRUE(set);
+    ASSERT_TRUE(v.found);
+    ASSERT_TRUE(calls == 0);
+    ASSERT_TRUE(sent < 250000);
+    ASSERT_TRUE(ended);
+    ASSERT_TRUE(zero);
+    ASSERT_TRUE(in_time);
+}
+
+// WC_NO_LIB_REPLY, set by hand only: builds this file against a library that
+// has no svr_lib_reply_out (no VWS_SVR_STATE_LIB_REPLY). F14 and its job are
+// then left out; no other line differs.
+#ifndef WC_NO_LIB_REPLY
+
+typedef struct
+{
+    vws_cid_t cid;
+    unsigned  calls_lib;    // hook calls after write 1 (svr_lib_reply_out)
+    unsigned  calls_host;   // hook calls after write 2 (on_data_out)
+} f14_run;
+
+// A PING built as the peer sweep builds it: unmasked, serialized.
+static vws_svr_data* f14_ping(vws_tcp_svr* s, vws_cid_t cid)
+{
+    vws_frame* ping = vws_frame_new(NULL, 0, PING_FRAME);
+    ping->mask      = 0;
+
+    vws_buffer*   frame = vws_serialize(ping);
+    vws_svr_data* data  = vws_svr_data_new(s, cid, &frame);
+    vws_buffer_free(frame);
+
+    return data;
+}
+
+// F14, one pass: write 1 through svr_lib_reply_out (the sweep's call), write
+// 2 the same frame through on_data_out, unmarked; hook calls after each.
+static void job_f14(vws_tcp_svr* s, void* arg)
+{
+    f14_run* j = (f14_run*)arg;
+
+    svr_lib_reply_out(s, f14_ping(s, j->cid));
+    j->calls_lib = atomic_load(&g_lost_calls);
+
+    s->on_data_out(f14_ping(s, j->cid), NULL);
+    j->calls_host = atomic_load(&g_lost_calls);
+}
+
+// F14: the peer sweep's PING to a cid no longer in the pool is not host data:
+// 0 hook calls after the write through svr_lib_reply_out; the same frame
+// through on_data_out (the control, same pass) then gives 1. The miss is made
+// by hand: the sweep itself only writes to a connected peer.
+CTEST(wc_lost, F14_sweep_ping_on_pool_miss_not_host_data)
+{
+    uint64_t cell_end = now_ms() + 30000;
+
+    tsrv t;
+    bool started = srv_start(&t);
+    int  fd      = started ? ws_raw_open_rcvbuf(t.port, 0) : -1;
+    bool set     = started && fd >= 0;
+
+    cnx_view v;
+    memset(&v, 0, sizeof(v));
+
+    for (int i = 0; set && i < 100; i++)
+    {
+        if (on_loop(&t, job_view, &v) && v.found)
+        {
+            break;
+        }
+
+        vws_msleep(10);
+    }
+
+    lost_reset(v.cid.key);
+
+    if (started)
+    {
+        t.tcp->data_lost_cb = lost_hook;
+    }
+
+    if (fd >= 0)
+    {
+        close(fd);
+        fd = -1;
+    }
+
+    bool gone = set && v.found && wait_conns(&t, 0, 5000);
+
+    f14_run j;
+    memset(&j, 0, sizeof(j));
+    j.cid = v.cid;
+
+    bool ran = gone && on_loop(&t, job_f14, &j);
+    bool a1  = ran && j.calls_lib == 0;
+    bool a2  = ran && j.calls_host == 1;
+    bool a3  = atomic_load(&g_lost_other_cid) == 0;
+
+    bool in_time = now_ms() <= cell_end;
+    bool pass    = a1 && a2 && a3 && in_time;
+
+    cell("F14", pass, "cid_gone=%d calls_after_lib_reply=%u (want 0) "
+         "calls_after_on_data_out=%u (want 1) other_cid=%u in_30s=%d", gone,
+         j.calls_lib, j.calls_host, atomic_load(&g_lost_other_cid), in_time);
+
+    if (t.tcp != NULL)
+    {
+        srv_stop(&t);
+    }
+
+    ASSERT_TRUE(gone);
+    ASSERT_TRUE(a1);
+    ASSERT_TRUE(a2);
+    ASSERT_TRUE(a3);
+    ASSERT_TRUE(in_time);
+}
+
 #endif
 
 int main(int argc, const char* argv[])
