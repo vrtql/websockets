@@ -966,10 +966,27 @@ void vws_tcp_svr_wakeup(vws_tcp_svr* s);
 /**
  * @brief Starts a VRTQL server.
  *
+ * Starts the workers, binds, listens, sets the state VS_RUNNING and serves
+ * until vws_tcp_svr_stop() is called; then it leaves the state VS_HALTED and
+ * returns 0.
+ *
+ * A server on which vws_tcp_svr_stop() has been called does not run. When
+ * the stop was called before this function set VS_RUNNING (also before this
+ * function was called, and also when that stop has already stopped waiting),
+ * the state never becomes VS_RUNNING: the function finishes that stop, leaves
+ * the state VS_HALTED and returns 0 at once. A thread that waits for
+ * VS_RUNNING on such a server does not see it.
+ *
+ * When the bind or the listen fails the function returns -1 with the state
+ * VS_FAILED; the workers are then ended by vws_tcp_svr_stop(). When a stop
+ * had been called before that failure, the function ends the workers itself
+ * and returns -1 with the state VS_HALTED, not VS_FAILED.
+ *
  * @param server The server to run.
  * @param host The host to bind the server.
  * @param port The port to bind the server.
- * @return 0 if successful, an error code otherwise.
+ * @return 0 when the server ran and was stopped, or was stopped before it
+ *   ran; -1 when the start failed.
  */
 int vws_tcp_svr_run(vws_tcp_svr* server, cstr host, int port);
 
@@ -1011,10 +1028,13 @@ void vws_tcp_svr_inetd_stop(vws_tcp_svr* server);
  * vws_tcp_svr_run() except that NO listening socket is created: connections
  * arrive exclusively via vws_tcp_svr_adopt() from an application-owned
  * acceptor. The loop is kept alive by the server's internal wakeup handle.
- * Stopped by vws_tcp_svr_stop(), exactly like vws_tcp_svr_run().
+ * Stopped by vws_tcp_svr_stop(), exactly like vws_tcp_svr_run(), including
+ * a stop called before the server is VS_RUNNING (the server does not run;
+ * 0 with VS_HALTED) and a start that fails after a stop (-1 with VS_HALTED).
  *
  * @param server The server to run.
- * @return 0 if successful, an error code otherwise.
+ * @return 0 when the server ran and was stopped, or was stopped before it
+ *   ran; -1 when the start failed.
  */
 int vws_tcp_svr_run_adopt(vws_tcp_svr* server);
 
@@ -1088,6 +1108,13 @@ void vws_tcp_svr_uv_close(vws_tcp_svr* server, uv_handle_t* handle);
  *
  * Called on a server that was never run, it waits the same time, reports the
  * same error and leaves the state VS_HALTED.
+ *
+ * A server on which stop has been called does not run. A stop may be called
+ * while the thread that runs the server has not reached VS_RUNNING yet, or
+ * has not been started: the stop is kept. vws_tcp_svr_run() and
+ * vws_tcp_svr_run_adopt() then never set VS_RUNNING; they finish the stop,
+ * leave the state VS_HALTED and return (see vws_tcp_svr_run()). If that
+ * happens while this call is still waiting, it returns without the error.
  *
  * @param server The server to stop.
  */

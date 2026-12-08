@@ -739,6 +739,26 @@ if(BUILD_SERVER)
             ./test_svr_free_halting )
   add_dependencies(test_svr_free_halting_leakcheck test_svr_free_halting)
 
+  # vws_tcp_svr_stop() called before vws_tcp_svr_run() reaches VS_RUNNING:
+  # a stop still waiting, a stop that has given up (waits out the 15 s stop
+  # budget), a stop still waiting with a failed bind, and the normal order
+  # as control. Loopback only.
+  add_executable(test_svr_stop_before_run test_svr_stop_before_run.c)
+  target_include_directories(test_svr_stop_before_run PRIVATE
+    ${PREFIX}/include)
+  target_link_libraries(test_svr_stop_before_run PRIVATE
+    static_test_lib static_lib ${OS_LIBS} -lm)
+  add_test(NAME test_svr_stop_before_run COMMAND test_svr_stop_before_run)
+  set_tests_properties(test_svr_stop_before_run PROPERTIES TIMEOUT 120)
+  add_dependencies(test_svr_stop_before_run static_test_lib static_lib)
+
+  add_custom_target(test_svr_stop_before_run_leakcheck
+    COMMAND valgrind --leak-check=full --show-reachable=yes
+            --error-exitcode=9
+            --suppressions=${VWS_VALGRIND_SUPPRESS}
+            ./test_svr_stop_before_run )
+  add_dependencies(test_svr_stop_before_run_leakcheck test_svr_stop_before_run)
+
   # borrowed-peer DOUBLE-FREE at the shutdown drain. #includes server.c
   # (statics shadow static_lib's server.o); queues a residual PEER_CONNECT
   # block borrowing the kvs peer and drives svr_shutdown (frees the peer) then

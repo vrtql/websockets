@@ -2127,6 +2127,76 @@ void vws_tcp_svr_wakeup(vws_tcp_svr* s)
     uv_async_send(s->wakeup);
 }
 
+// The one step by which vws_tcp_svr_run() and vws_tcp_svr_run_adopt() take
+// the server out of the state it was created in: to VS_RUNNING when the start
+// succeeded, to VS_FAILED when it did not (the value of to).
+//
+// It is not a plain store, because vws_tcp_svr_stop() may have been called
+// before the thread that runs the server got here, and a store would write
+// over that stop: the server would be VS_RUNNING (or VS_FAILED) on queues
+// that are already halting, the stop would never be served, and the join of
+// this thread would never return.
+//
+// Returns true when the state was set to the value asked for. Returns false
+// when a stop has been called: the state is then VS_HALTING, nothing else has
+// been written, and the caller finishes that stop instead of starting.
+//
+// How a stop is known: every stop sets requests.state to VS_HALTING, and
+// nothing puts it back before svr_shutdown(). The server state alone does not
+// say it, since a stop that has given up waiting puts VS_HALTED back.
+static bool svr_leave_start(vws_tcp_svr* server, uint8_t to)
+{
+    if (server->requests.state == VS_HALTING)
+    {
+        // A stop was called. If it is still waiting the state is VS_HALTING
+        // already and this exchange does nothing. If it has given up the
+        // state is VS_HALTED again: make it VS_HALTING, which is what the
+        // workers and the halting arm of uv_thread() test to finish.
+        uint8_t expected = VS_HALTED;
+
+        atomic_compare_exchange_strong( &server->state,
+                                        &expected,
+                                        (uint8_t)VS_HALTING );
+
+        // The stop has sent this wakeup itself, except a stop that took its
+        // failed-start arm. Sends are merged, so one more costs nothing and
+        // the halting arm of uv_thread() is certain to be called.
+        uv_async_send(server->wakeup);
+
+        return false;
+    }
+
+    // No stop so far. Any state but VS_HALTING is replaced, as the plain store
+    // did; VS_HALTING means a stop came in just now, and it stays.
+    uint8_t seen = server->state;
+
+    while (seen != VS_HALTING)
+    {
+        if (atomic_compare_exchange_strong(&server->state, &seen, to))
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+// The end of a start that failed (bind, listen, no live handle) on a server
+// on which a stop has been called: svr_leave_start() returned false. The loop
+// never ran, so nothing else joins the workers, and VS_FAILED was not written,
+// so every worker finds VS_HALTING and leaves. Join them and leave the server
+// VS_HALTED, which is what the stop is waiting for and what the free
+// functions need.
+static void svr_finish_stop_unstarted(vws_tcp_svr* server)
+{
+    for (int i = 0; i < server->pool_size; i++)
+    {
+        uv_thread_join(&server->threads[i]);
+    }
+
+    server->state = VS_HALTED;
+}
+
 int vws_tcp_svr_run(vws_tcp_svr* server, cstr host, int port)
 {
     svr_connections_limit_init(server);
@@ -2179,8 +2249,13 @@ int vws_tcp_svr_run(vws_tcp_svr* server, cstr host, int port)
         uv_close((uv_handle_t*)socket, svr_on_close_discard);
 
         // expose a distinct failure state so a caller polling for
-        // startup breaks instead of spinning forever on VS_HALTED.
-        server->state = VS_FAILED;
+        // startup breaks instead of spinning forever on VS_HALTED. Not when
+        // a stop has been called: then finish the stop (see svr_leave_start).
+        if (svr_leave_start(server, VS_FAILED) == false)
+        {
+            svr_finish_stop_unstarted(server);
+        }
+
         return -1;
     }
 
@@ -2196,7 +2271,11 @@ int vws_tcp_svr_run(vws_tcp_svr* server, cstr host, int port)
         uv_close((uv_handle_t*)socket, svr_on_close_discard);
 
         // expose the failure state (see the bind arm above).
-        server->state = VS_FAILED;
+        if (svr_leave_start(server, VS_FAILED) == false)
+        {
+            svr_finish_stop_unstarted(server);
+        }
+
         return -1;
     }
 
@@ -2209,8 +2288,9 @@ int vws_tcp_svr_run(vws_tcp_svr* server, cstr host, int port)
 
     //> Start server
 
-    // Set state to running
-    server->state = VS_RUNNING;
+    // Set state to running, unless a stop has been called: then the state is
+    // VS_HALTING and the loop below runs only to finish that stop.
+    svr_leave_start(server, VS_RUNNING);
 
     if (vws.tracelevel >= VT_SERVICE)
     {
@@ -2222,13 +2302,20 @@ int vws_tcp_svr_run(vws_tcp_svr* server, cstr host, int port)
     svr_sigpipe_guard sigpipe_guard;
     svr_sigpipe_block(&sigpipe_guard);
 
-    while (vws_tcp_svr_is_running(server))
+    // The loop is entered at least once, whatever the state is by now. A stop
+    // called before this point (before the step above, or between it and
+    // here) has left its wakeup on the loop, and only uv_run() serves it:
+    // the halting arm of uv_thread() joins the workers and stops the loop.
+    // Were the state tested first, such a stop would be skipped and the
+    // workers left running under the caller's free.
+    do
     {
         // Run UV loop. This runs indefinitely, passing network I/O and and out
         // of system until server is shutdown by vws_tcp_svr_stop() (by external
         // thread).
         uv_run(server->loop, UV_RUN_DEFAULT);
     }
+    while (vws_tcp_svr_is_running(server));
 
     //> Shutdown server
 
@@ -2311,14 +2398,21 @@ int vws_tcp_svr_run_adopt(vws_tcp_svr* server)
     if (uv_loop_alive(server->loop) == 0)
     {
         vws.error(VE_RT, "vws_tcp_svr_run_adopt(): loop holds no live handle");
-        server->state = VS_FAILED;
+
+        // Not VS_FAILED when a stop has been called (see svr_leave_start).
+        if (svr_leave_start(server, VS_FAILED) == false)
+        {
+            svr_finish_stop_unstarted(server);
+        }
+
         return -1;
     }
 
     //> Start server
 
-    // Set state to running
-    server->state = VS_RUNNING;
+    // Set state to running, unless a stop has been called: then the state is
+    // VS_HALTING and the loop below runs only to finish that stop.
+    svr_leave_start(server, VS_RUNNING);
 
     if (vws.tracelevel >= VT_SERVICE)
     {
@@ -2332,13 +2426,20 @@ int vws_tcp_svr_run_adopt(vws_tcp_svr* server)
     svr_sigpipe_guard sigpipe_guard;
     svr_sigpipe_block(&sigpipe_guard);
 
-    while (vws_tcp_svr_is_running(server))
+    // The loop is entered at least once, whatever the state is by now. A stop
+    // called before this point (before the step above, or between it and
+    // here) has left its wakeup on the loop, and only uv_run() serves it:
+    // the halting arm of uv_thread() joins the workers and stops the loop.
+    // Were the state tested first, such a stop would be skipped and the
+    // workers left running under the caller's free.
+    do
     {
         // Run UV loop. This runs indefinitely, passing network I/O and and out
         // of system until server is shutdown by vws_tcp_svr_stop() (by external
         // thread).
         uv_run(server->loop, UV_RUN_DEFAULT);
     }
+    while (vws_tcp_svr_is_running(server));
 
     //> Shutdown server (the run() tail minus the listen-handle close)
 
