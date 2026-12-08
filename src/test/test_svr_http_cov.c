@@ -266,19 +266,39 @@ CTEST(svr_http_cov, cap_431_headers_too_large)
 // Control in the same cell: 100 lines get no 431 (/close: the handler
 // returns -1 and the server closes without a reply).
 
-static void send_header_lines(vws_socket* s, int n)
+// Send "GET /close" + n header lines + the empty line. cut < 0: the whole
+// request in ONE write. cut >= 0: TWO writes, the first ends just before
+// header line number cut, the second (50 ms later) holds the rest and the
+// empty line.
+static void send_request_lines(vws_socket* s, int n, int cut)
 {
-    char line[32];
+    char   req[4096];
+    size_t len   = 0;
+    size_t split = 0;
 
-    send_str(s, "GET /close HTTP/1.1\r\n");
+    len += snprintf(req + len, sizeof(req) - len, "GET /close HTTP/1.1\r\n");
 
     for (int i = 0; i < n; i++)
     {
-        snprintf(line, sizeof(line), "h%05d: v\r\n", i);
-        send_str(s, line);
+        if (i == cut)
+        {
+            split = len;
+        }
+
+        len += snprintf(req + len, sizeof(req) - len, "h%05d: v\r\n", i);
     }
 
-    send_str(s, "\r\n");
+    len += snprintf(req + len, sizeof(req) - len, "\r\n");
+
+    if (cut < 0)
+    {
+        vws_socket_write(s, (ucstr)req, len);
+        return;
+    }
+
+    vws_socket_write(s, (ucstr)req, split);
+    vws_msleep(50);
+    vws_socket_write(s, (ucstr)req + split, len - split);
 }
 
 CTEST(svr_http_cov, S1_101_lines_431)
@@ -286,13 +306,13 @@ CTEST(svr_http_cov, S1_101_lines_431)
     ensure_server();
 
     vws_socket* s = cnx_open();
-    send_header_lines(s, 101);
+    send_request_lines(s, 101, -1);
     bool got431 = read_until(s, "431 Request Header Fields Too Large");
     bool closed = wait_for_close(s);
     vws_socket_free(s);
 
     vws_socket* c = cnx_open();
-    send_header_lines(c, 100);
+    send_request_lines(c, 100, -1);
     bool c_closed = wait_for_close(c);
     bool c_431    = buf_contains(c->buffer, "431");
     vws_socket_free(c);
@@ -300,6 +320,37 @@ CTEST(svr_http_cov, S1_101_lines_431)
     bool p = got431 && closed && c_closed && !c_431;
 
     printf("CELL S1 %s n=101 got431=%d closed=%d; n=100 closed=%d got431=%d\n",
+           p ? "PASS" : "FAIL", (int)got431, (int)closed, (int)c_closed,
+           (int)c_431);
+    fflush(stdout);
+
+    ASSERT_TRUE(got431);
+    ASSERT_TRUE(closed);
+    ASSERT_TRUE(c_closed);
+    ASSERT_FALSE(c_431);
+}
+
+// Same as S1 with the request in TWO writes, cut before header line 50: the
+// line count is carried across server read events.
+CTEST(svr_http_cov, S1b_101_lines_two_writes)
+{
+    ensure_server();
+
+    vws_socket* s = cnx_open();
+    send_request_lines(s, 101, 50);
+    bool got431 = read_until(s, "431 Request Header Fields Too Large");
+    bool closed = wait_for_close(s);
+    vws_socket_free(s);
+
+    vws_socket* c = cnx_open();
+    send_request_lines(c, 100, 50);
+    bool c_closed = wait_for_close(c);
+    bool c_431    = buf_contains(c->buffer, "431");
+    vws_socket_free(c);
+
+    bool p = got431 && closed && c_closed && !c_431;
+
+    printf("CELL S1b %s n=101 got431=%d closed=%d; n=100 closed=%d got431=%d\n",
            p ? "PASS" : "FAIL", (int)got431, (int)closed, (int)c_closed,
            (int)c_431);
     fflush(stdout);
