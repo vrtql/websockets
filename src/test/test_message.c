@@ -24,6 +24,7 @@
 #include <unistd.h>
 #include <signal.h>
 #include <sys/wait.h>
+#include <time.h>
 
 //------------------------------------------------------------------------------
 // One-shot fault injection
@@ -561,6 +562,359 @@ CTEST(message, recv)
     vws_buffer_free(b);
     vrtql_msg_free(src);
 }
+
+//------------------------------------------------------------------------------
+// Map-entry limit (vsa f6d6a9fc09). vrtql_msg_deserialize accepts at most
+// VWS_MAX_MSG_ENTRIES (64) entries in the routing map and in the headers map,
+// each; a message with more in either map is not decoded (false, vws error
+// set, nothing of that map stored). Each cell prints one line
+// "CELL <id> PASS|FAIL k=v ..." before its asserts. The messages are built by
+// hand (not by vrtql_msg_serialize), so the counts are the cells' own.
+//
+// LIM_NO_FIELDS is set by hand on the compile line of the red build only (never
+// in CMakeLists). With it the cells that read the new field are left out, so
+// the file builds against the unchanged library. The plain build is the full
+// file.
+//------------------------------------------------------------------------------
+
+// MessagePack: array of 3 = routing map32 (r entries) + headers map32 (h
+// entries) + bin8 content of length 0. Keys "kNNNNN", values "v".
+static unsigned char* lim_mpack(uint32_t r, uint32_t h, size_t* len)
+{
+    size_t         cap = 16 + ((size_t)r + h) * 10;
+    unsigned char* b   = (unsigned char*)vws.malloc(cap);
+    size_t         n   = 0;
+    uint32_t       counts[2] = { r, h };
+
+    b[n++] = 0x93;
+
+    for (int m = 0; m < 2; m++)
+    {
+        uint32_t c = counts[m];
+
+        b[n++] = 0xdf;
+        b[n++] = (unsigned char)(c >> 24);
+        b[n++] = (unsigned char)(c >> 16);
+        b[n++] = (unsigned char)(c >> 8);
+        b[n++] = (unsigned char)(c);
+
+        for (uint32_t i = 0; i < c; i++)
+        {
+            char key[8];
+            snprintf(key, sizeof(key), "k%05u", (unsigned)i);
+            b[n++] = 0xa6;
+            memcpy(b + n, key, 6);
+            n += 6;
+            b[n++] = 0xa1;
+            b[n++] = 'v';
+        }
+    }
+
+    b[n++] = 0xc4;
+    b[n++] = 0x00;
+    *len   = n;
+
+    return b;
+}
+
+// JSON: [{routing: r entries}, {headers: h entries}, "c"].
+static char* lim_json(uint32_t r, uint32_t h, size_t* len)
+{
+    size_t   cap = 16 + ((size_t)r + h) * 16;
+    char*    b   = (char*)vws.malloc(cap);
+    size_t   n   = 0;
+    uint32_t counts[2] = { r, h };
+
+    n += (size_t)snprintf(b + n, cap - n, "[");
+
+    for (int m = 0; m < 2; m++)
+    {
+        n += (size_t)snprintf(b + n, cap - n, "%s{", m == 0 ? "" : ",");
+
+        for (uint32_t i = 0; i < counts[m]; i++)
+        {
+            n += (size_t)snprintf(b + n, cap - n, "%s\"k%05u\":\"v\"",
+                                  i == 0 ? "" : ",", (unsigned)i);
+        }
+
+        n += (size_t)snprintf(b + n, cap - n, "}");
+    }
+
+    n += (size_t)snprintf(b + n, cap - n, ",\"c\"]");
+    *len = n;
+
+    return b;
+}
+
+// The result of one decode into a new message.
+typedef struct
+{
+    bool     ok;       // vrtql_msg_deserialize result
+    size_t   routing;  // entries stored in routing
+    size_t   headers;  // entries stored in headers
+    uint64_t code;     // vws.e.code after the call (cleared before)
+} lim_decode;
+
+// Decode r routing + h header entries in the form (json false = MessagePack)
+// into a new message. max_entries is set first when set_max is true.
+static lim_decode lim_decode_set(bool json, uint32_t r, uint32_t h,
+                                 bool set_max, size_t max)
+{
+    size_t     len;
+    void*      b = json ? (void*)lim_json(r, h, &len)
+                        : (void*)lim_mpack(r, h, &len);
+    vrtql_msg* m = vrtql_msg_new();
+    lim_decode d;
+
+#ifndef LIM_NO_FIELDS
+    if (set_max == true)
+    {
+        m->max_entries = max;
+    }
+#else
+    (void)set_max;
+    (void)max;
+#endif
+
+    vws.clear_error();
+    d.ok      = vrtql_msg_deserialize(m, (ucstr)b, len);
+    d.code    = vws.e.code;
+    d.routing = vws_kvs_size(m->routing);
+    d.headers = vws_kvs_size(m->headers);
+    vws.clear_error();
+
+    vrtql_msg_free(m);
+    vws.free(b);
+
+    return d;
+}
+
+static lim_decode lim_decode_one(bool json, uint32_t r, uint32_t h)
+{
+    return lim_decode_set(json, r, h, false, 0);
+}
+
+static void lim_mprint(cstr id, bool pass, cstr half, lim_decode d)
+{
+    printf("CELL %s %s %s ok=%d routing=%zu headers=%zu code=%llu\n", id,
+           pass ? "PASS" : "FAIL", half, (int)d.ok, d.routing, d.headers,
+           (unsigned long long)d.code);
+    fflush(stdout);
+}
+
+// One map at the limit and one over: routing (headers == false, headers of 0)
+// or headers (routing of 1).
+static void lim_map_cell(cstr id, bool json, bool headers)
+{
+    uint32_t   r64 = headers ? 1 : 64, h64 = headers ? 64 : 0;
+    uint32_t   r65 = headers ? 1 : 65, h65 = headers ? 65 : 0;
+    lim_decode a   = lim_decode_one(json, r64, h64);
+    lim_decode o   = lim_decode_one(json, r65, h65);
+
+    size_t a_n = headers ? a.headers : a.routing;
+    size_t o_n = headers ? o.headers : o.routing;
+    bool   pa  = (a.ok == true && a_n == 64);
+    bool   po  = (o.ok == false && o_n == 0);
+
+    lim_mprint(id, pa, "n=64", a);
+    lim_mprint(id, po, "n=65", o);
+
+    ASSERT_TRUE(pa);
+    ASSERT_TRUE(po);
+}
+
+CTEST(message, M1_mpack_routing_64_65)
+{
+    lim_map_cell("M1", false, false);
+}
+
+CTEST(message, M2_mpack_headers_64_65)
+{
+    lim_map_cell("M2", false, true);
+}
+
+CTEST(message, M3_json_routing_64_65)
+{
+    lim_map_cell("M3", true, false);
+}
+
+CTEST(message, M4_json_headers_64_65)
+{
+    lim_map_cell("M4", true, true);
+}
+
+CTEST(message, M5_refusal_sets_error)
+{
+    lim_decode mr = lim_decode_one(false, 65, 0);
+    lim_decode mh = lim_decode_one(false, 1, 65);
+    lim_decode jr = lim_decode_one(true, 65, 0);
+    lim_decode jh = lim_decode_one(true, 1, 65);
+
+    bool p1 = (mr.ok == false && mr.code == VE_RT);
+    bool p2 = (mh.ok == false && mh.code == VE_RT);
+    bool p3 = (jr.ok == false && jr.code == VE_RT);
+    bool p4 = (jh.ok == false && jh.code == VE_RT);
+
+    lim_mprint("M5", p1, "mpack routing n=65", mr);
+    lim_mprint("M5", p2, "mpack headers n=65", mh);
+    lim_mprint("M5", p3, "json routing n=65", jr);
+    lim_mprint("M5", p4, "json headers n=65", jh);
+
+    ASSERT_TRUE(p1);
+    ASSERT_TRUE(p2);
+    ASSERT_TRUE(p3);
+    ASSERT_TRUE(p4);
+}
+
+// The descending input of the cost probe (park probe kvs_cost_probe.c): equal
+// width lower-case keys, empty values, in the routing map.
+static void lim_name_of(size_t i, size_t width, char* out)
+{
+    for (size_t k = 0; k < width; k++)
+    {
+        out[width - 1 - k] = (char)('a' + (i % 26));
+        i /= 26;
+    }
+}
+
+static size_t lim_width_for(size_t n)
+{
+    size_t width = 1;
+    size_t span  = 26;
+
+    while (span < n)
+    {
+        span *= 26;
+        width++;
+    }
+
+    return width;
+}
+
+static double lim_cpu_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+CTEST(message, MT_time_25000_desc)
+{
+    size_t         n     = 25000;
+    size_t         width = lim_width_for(n);
+    size_t         cap   = 16 + n * (width + 2);
+    unsigned char* buf   = (unsigned char*)vws.malloc(cap);
+    size_t         len   = 0;
+
+    buf[len++] = 0x93;
+    buf[len++] = 0xdf;
+    buf[len++] = (unsigned char)(n >> 24);
+    buf[len++] = (unsigned char)(n >> 16);
+    buf[len++] = (unsigned char)(n >> 8);
+    buf[len++] = (unsigned char)(n);
+
+    for (size_t i = 0; i < n; i++)
+    {
+        buf[len++] = (unsigned char)(0xa0 | width);
+        lim_name_of(n - 1 - i, width, (char*)buf + len);
+        len += width;
+        buf[len++] = 0xa0;
+    }
+
+    buf[len++] = 0x80;
+    buf[len++] = 0xc4;
+    buf[len++] = 0x00;
+
+    vrtql_msg* m  = vrtql_msg_new();
+    double     t0 = lim_cpu_ms();
+    bool       ok = vrtql_msg_deserialize(m, buf, len);
+    double     ms = lim_cpu_ms() - t0;
+    bool       p  = (ok == false && ms < 1000.0);
+
+    printf("CELL MT %s n=25000 ok=%d cpu_ms=%.1f\n", p ? "PASS" : "FAIL",
+           (int)ok, ms);
+    fflush(stdout);
+
+    vrtql_msg_free(m);
+    vws.free(buf);
+    vws.clear_error();
+
+    ASSERT_FALSE(ok);
+    ASSERT_TRUE(ms < 1000.0);
+}
+
+// Group 2: the new field. Left out of the red build (LIM_NO_FIELDS).
+#ifndef LIM_NO_FIELDS
+
+CTEST(message, MF1_default_and_zero)
+{
+    vrtql_msg* m   = vrtql_msg_new();
+    size_t     def = m->max_entries;
+    vrtql_msg_free(m);
+
+    lim_decode a  = lim_decode_set(false, 64, 0, true, 0);
+    lim_decode o  = lim_decode_set(false, 65, 0, true, 0);
+    lim_decode ja = lim_decode_set(true, 64, 0, true, 0);
+    lim_decode jo = lim_decode_set(true, 65, 0, true, 0);
+
+    bool p0 = (def == VWS_MAX_MSG_ENTRIES);
+    bool p1 = (a.ok == true && a.routing == 64);
+    bool p2 = (o.ok == false && o.routing == 0);
+    bool p3 = (ja.ok == true && ja.routing == 64);
+    bool p4 = (jo.ok == false && jo.routing == 0);
+
+    printf("CELL MF1 %s default max_entries=%zu\n", p0 ? "PASS" : "FAIL",
+           def);
+    lim_mprint("MF1", p1, "mpack n=64 max=0", a);
+    lim_mprint("MF1", p2, "mpack n=65 max=0", o);
+    lim_mprint("MF1", p3, "json n=64 max=0", ja);
+    lim_mprint("MF1", p4, "json n=65 max=0", jo);
+
+    ASSERT_TRUE(p0);
+    ASSERT_TRUE(p1);
+    ASSERT_TRUE(p2);
+    ASSERT_TRUE(p3);
+    ASSERT_TRUE(p4);
+}
+
+CTEST(message, MF2_changed_field_obeyed)
+{
+    lim_decode a = lim_decode_set(false, 3, 0, true, 3);
+    lim_decode o = lim_decode_set(false, 4, 0, true, 3);
+    lim_decode w = lim_decode_set(false, 200, 0, true, 200);
+
+    bool p1 = (a.ok == true && a.routing == 3);
+    bool p2 = (o.ok == false && o.routing == 0);
+    bool p3 = (w.ok == true && w.routing == 200);
+
+    lim_mprint("MF2", p1, "n=3 max=3", a);
+    lim_mprint("MF2", p2, "n=4 max=3", o);
+    lim_mprint("MF2", p3, "n=200 max=200", w);
+
+    ASSERT_TRUE(p1);
+    ASSERT_TRUE(p2);
+    ASSERT_TRUE(p3);
+}
+
+CTEST(message, MF3_copy_carries)
+{
+    vrtql_msg* m   = vrtql_msg_new();
+    m->max_entries = 3;
+    vrtql_msg* c   = vrtql_msg_copy(m);
+    bool       p   = (c != NULL && c->max_entries == 3);
+
+    printf("CELL MF3 %s copy max_entries=%zu\n", p ? "PASS" : "FAIL",
+           c != NULL ? c->max_entries : (size_t)0);
+    fflush(stdout);
+
+    vrtql_msg_free(m);
+    vrtql_msg_free(c);
+
+    ASSERT_TRUE(p);
+}
+
+#endif // LIM_NO_FIELDS
 
 //------------------------------------------------------------------------------
 

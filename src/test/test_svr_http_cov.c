@@ -262,6 +262,54 @@ CTEST(svr_http_cov, cap_431_headers_too_large)
     vws_socket_free(s);
 }
 
+// --- header-line limit (vsa f6d6a9fc09): 101 short lines -> 431 + close ---
+// Control in the same cell: 100 lines get no 431 (/close: the handler
+// returns -1 and the server closes without a reply).
+
+static void send_header_lines(vws_socket* s, int n)
+{
+    char line[32];
+
+    send_str(s, "GET /close HTTP/1.1\r\n");
+
+    for (int i = 0; i < n; i++)
+    {
+        snprintf(line, sizeof(line), "h%05d: v\r\n", i);
+        send_str(s, line);
+    }
+
+    send_str(s, "\r\n");
+}
+
+CTEST(svr_http_cov, S1_101_lines_431)
+{
+    ensure_server();
+
+    vws_socket* s = cnx_open();
+    send_header_lines(s, 101);
+    bool got431 = read_until(s, "431 Request Header Fields Too Large");
+    bool closed = wait_for_close(s);
+    vws_socket_free(s);
+
+    vws_socket* c = cnx_open();
+    send_header_lines(c, 100);
+    bool c_closed = wait_for_close(c);
+    bool c_431    = buf_contains(c->buffer, "431");
+    vws_socket_free(c);
+
+    bool p = got431 && closed && c_closed && !c_431;
+
+    printf("CELL S1 %s n=101 got431=%d closed=%d; n=100 closed=%d got431=%d\n",
+           p ? "PASS" : "FAIL", (int)got431, (int)closed, (int)c_closed,
+           (int)c_431);
+    fflush(stdout);
+
+    ASSERT_TRUE(got431);
+    ASSERT_TRUE(closed);
+    ASSERT_TRUE(c_closed);
+    ASSERT_FALSE(c_431);
+}
+
 // --- garbage: fatal parse error, no oversize status -> close, no reply --
 
 CTEST(svr_http_cov, parse_error_no_status)
