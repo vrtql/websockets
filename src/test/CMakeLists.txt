@@ -708,6 +708,18 @@ if(BUILD_SERVER)
       PROPERTIES DISABLED TRUE)
   endif()
 
+  # vws_tcp_svr_stop() with a worker probing a peer that does not
+  # answer: the listener's accept queue is full, so the probe connect
+  # stays unanswered. Loopback only. The program ends itself after 30 s.
+  add_executable(test_svr_stop_dial test_svr_stop_dial.c)
+  target_include_directories(test_svr_stop_dial PRIVATE
+    ${PREFIX}/include)
+  target_link_libraries(test_svr_stop_dial PRIVATE
+    static_test_lib static_lib ${OS_LIBS} -lm)
+  add_test(NAME test_svr_stop_dial COMMAND test_svr_stop_dial)
+  set_tests_properties(test_svr_stop_dial PROPERTIES TIMEOUT 90)
+  add_dependencies(test_svr_stop_dial static_test_lib static_lib)
+
   # borrowed-peer DOUBLE-FREE at the shutdown drain. #includes server.c
   # (statics shadow static_lib's server.o); queues a residual PEER_CONNECT
   # block borrowing the kvs peer and drives svr_shutdown (frees the peer) then

@@ -15,6 +15,8 @@
 #include <pthread.h>
 #include <signal.h>
 #include <time.h>
+#include <errno.h>
+#include <poll.h>
 #endif
 
 #include "server.h"
@@ -2696,9 +2698,128 @@ void vws_tcp_svr_inetd_stop(vws_tcp_svr* server)
 // removing it is a behavior change (double connect load + TOCTOU window are
 // real but the probe also gates the PEER_CONNECT fast-fail arm); left for a
 // separate decision rather than changed here.
-bool svr_resolve(cstr host, int port)
+
+// The probe connect of svr_resolve(), on a socket already in non-blocking
+// mode. It waits for the outcome in slices of 100 ms and reads the server
+// state between slices, so that a worker waiting on a peer that does not
+// answer leaves as soon as the server is stopped. No time limit is added:
+// the operating system ends an unanswered attempt as it does for a blocking
+// connect, and the result is the same. Same steps as connect_to_host_timed()
+// in socket.c (in-progress test, poll, SO_ERROR).
+//
+// Returns 1 when connected, 0 when the connect failed, -1 when the wait was
+// ended because the server is halting (nothing failed).
+static int svr_probe_connect( vws_tcp_svr* server,
+                              vws_sockfd_t sockfd,
+                              const struct sockaddr* addr,
+                              size_t addrlen )
+{
+#if defined(__windows__)
+
+    if (connect(sockfd, addr, (int)addrlen) == 0)
+    {
+        return 1;
+    }
+
+    if (WSAGetLastError() != WSAEWOULDBLOCK)
+    {
+        return 0;
+    }
+
+#else
+
+    if (connect(sockfd, addr, (socklen_t)addrlen) == 0)
+    {
+        return 1;
+    }
+
+    if (errno != EINPROGRESS && errno != EINTR)
+    {
+        return 0;
+    }
+
+#endif
+
+    while (true)
+    {
+        // Only a stop ends the wait early (the test the worker loop makes).
+        if (server->state == VS_HALTING)
+        {
+            return -1;
+        }
+
+        struct pollfd pfd;
+
+        pfd.fd      = sockfd;
+        pfd.events  = POLLOUT;
+        pfd.revents = 0;
+
+#if defined(__windows__)
+
+        int rc = WSAPoll(&pfd, 1, 100);
+
+        if (rc < 0)
+        {
+            return 0;
+        }
+
+#else
+
+        int rc = poll(&pfd, 1, 100);
+
+        if (rc < 0)
+        {
+            if (errno == EINTR)
+            {
+                continue;
+            }
+
+            return 0;
+        }
+
+#endif
+
+        if (rc > 0)
+        {
+            break; // The attempt has ended: connected or failed
+        }
+    }
+
+    // How the attempt ended
+    int err = 0;
+
+#if defined(__windows__)
+
+    int len = (int)sizeof(err);
+
+    if (getsockopt(sockfd, SOL_SOCKET, SO_ERROR, (char*)&err, &len) != 0)
+    {
+        return 0;
+    }
+
+#else
+
+    socklen_t len = (socklen_t)sizeof(err);
+
+    if (getsockopt(sockfd, SOL_SOCKET, SO_ERROR, &err, &len) != 0)
+    {
+        return 0;
+    }
+
+    // As after a failed blocking connect
+    errno = err;
+
+#endif
+
+    return (err == 0) ? 1 : 0;
+}
+
+bool svr_resolve(vws_tcp_svr* server, cstr host, int port)
 {
     vws_sockfd_t sockfd = VWS_INVALID_SOCKET;
+
+    // Set when the probe was ended because the server is halting
+    bool halting = false;
 
     // Resolve the host
     struct addrinfo hints, *res, *res0;
@@ -2755,7 +2876,19 @@ bool svr_resolve(cstr host, int port)
             }
         }
 
-        if (connect(sockfd, res->ai_addr, res->ai_addrlen) == -1)
+        // The probe waits in non-blocking mode so that a stop can end it
+        // (see svr_probe_connect).
+        int rc = 0;
+
+        if (vws_socket_set_nonblocking(sockfd) == true)
+        {
+            rc = svr_probe_connect( server,
+                                    sockfd,
+                                    res->ai_addr,
+                                    (size_t)res->ai_addrlen );
+        }
+
+        if (rc != 1)
         {
 #if defined(__windows__)
             closesocket(sockfd);
@@ -2763,6 +2896,14 @@ bool svr_resolve(cstr host, int port)
             close(sockfd);
 #endif
             sockfd = VWS_INVALID_SOCKET;
+
+            if (rc == -1)
+            {
+                // The server is halting: nothing failed, try no further
+                // address and report no error.
+                halting = true;
+                break;
+            }
 
             vws.error(VE_SYS, "Failed to connect");
             continue;
@@ -2773,6 +2914,11 @@ bool svr_resolve(cstr host, int port)
 
     // Free the addrinfo structure for this host
     freeaddrinfo(res0);
+
+    if (halting == true)
+    {
+        return false;
+    }
 
     if (sockfd == VWS_INVALID_SOCKET)
     {
@@ -4728,7 +4874,7 @@ void ws_svr_client_data_in(vws_svr_data* block, void* x)
 
         // Resolve. [vws SV6] The out-param is gone (it was never written; the
         // peer's cid.addr is populated by uv_tcp_getpeername at cnx setup).
-        if (svr_resolve(peer->host, peer->port) == false)
+        if (svr_resolve((vws_tcp_svr*)server, peer->host, peer->port) == false)
         {
             // [vws SV7] VE_SYS, not VL_WARN: error code, not log level (this
             // is a resolution/connect failure, the VE_SYS class).
