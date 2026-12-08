@@ -7,6 +7,13 @@
 extern "C" {
 #endif
 
+// Default limit on the number of entries in one map of a message, the routing
+// map and the headers map each (see vrtql_msg.max_entries, which holds the
+// limit for each message).
+#ifndef VWS_MAX_MSG_ENTRIES
+#define VWS_MAX_MSG_ENTRIES 64u
+#endif
+
 typedef enum
 {
     VM_MPACK_FORMAT,
@@ -42,6 +49,14 @@ typedef struct vrtql_msg
     uint64_t flags;            /**< Message state flags                */
     vrtql_msg_format_t format; /**< Message format                     */
     void* data;                /**< User-defined data                  */
+
+    /**< Maximum number of entries vrtql_msg_deserialize() accepts in the
+         routing map and in the headers map, each. A serialized message with
+         more in either map is not decoded: vrtql_msg_deserialize() returns
+         false. It does not limit what the setters store. 0 = the default,
+         VWS_MAX_MSG_ENTRIES (never unlimited). Set to VWS_MAX_MSG_ENTRIES by
+         vrtql_msg_new(); may be changed before the decode. */
+    size_t max_entries;
 
 } vrtql_msg;
 

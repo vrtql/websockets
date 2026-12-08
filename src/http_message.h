@@ -16,6 +16,19 @@ extern "C" {
 // vws_http_msg.max_request_size.
 #define VWS_MAX_HTTP_REQUEST_SIZE (128u * 1024u)  // 128 KiB
 
+// Default limit on the number of header lines in one HTTP request (see
+// vws_http_msg.max_headers, which holds the limit for each message). Every
+// header line counts, a repeated name too, and so does a trailer line.
+#ifndef VWS_MAX_HTTP_HEADERS
+#define VWS_MAX_HTTP_HEADERS 100u
+#endif
+
+// The same limit for one HTTP response: the default of a vws_http_msg made
+// with HTTP_RESPONSE.
+#ifndef VWS_MAX_HTTP_RESPONSE_HEADERS
+#define VWS_MAX_HTTP_RESPONSE_HEADERS 1000u
+#endif
+
 /**
  * @struct vws_http_msg
  * @brief Structure representing an HTTP request
@@ -70,6 +83,17 @@ typedef struct vws_http_msg
      *  (Request Header Fields Too Large) if a header or the body did; 0 if not
      *  tripped. */
     int oversize_status;
+
+    /** Number of header lines begun so far. */
+    size_t header_count;
+
+    /** Maximum number of header lines. The header line that would pass it
+     *  fails the parse like a header over the size limit: the callback
+     *  returns an error and oversize_status is 431. 0 = the default (never
+     *  unlimited): VWS_MAX_HTTP_HEADERS for a request,
+     *  VWS_MAX_HTTP_RESPONSE_HEADERS for a response. Set to that default by
+     *  vws_http_msg_new(); may be changed before the parse. */
+    size_t max_headers;
 } vws_http_msg;
 
 /**

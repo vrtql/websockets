@@ -87,6 +87,23 @@ ucstr lcase(char* s)
     return (ucstr)s;
 }
 
+// The limit on header lines in force for this message: max_headers, or the
+// default for the kind of message when it is 0.
+static size_t http_header_limit(vws_http_msg* req)
+{
+    if (req->max_headers != 0)
+    {
+        return req->max_headers;
+    }
+
+    if (req->parser->type == HTTP_RESPONSE)
+    {
+        return VWS_MAX_HTTP_RESPONSE_HEADERS;
+    }
+
+    return VWS_MAX_HTTP_HEADERS;
+}
+
 static void process_header(vws_http_msg* req)
 {
     // Emit the accumulated field/value pair and ALWAYS clear both buffers. The
@@ -122,6 +139,10 @@ vws_http_msg* vws_http_msg_new(int mode)
     req->request_bytes    = 0;
     req->max_request_size = VWS_MAX_HTTP_REQUEST_SIZE;
     req->oversize_status  = 0;
+    req->header_count     = 0;
+    req->max_headers      = (mode == HTTP_RESPONSE)
+                                ? VWS_MAX_HTTP_RESPONSE_HEADERS
+                                : VWS_MAX_HTTP_HEADERS;
     req->headers          = vws_kvs_new(10, false); // Case-insensitive headers
 
     llhttp_settings_init(req->settings);
@@ -219,6 +240,22 @@ int on_header_field(llhttp_t* p, cstr at, size_t l)
     {
         req->oversize_status = 431;   // Request Header Fields Too Large
         return -1;
+    }
+
+    // Count the header lines. A new line begins here when the previous pair is
+    // complete (in_value) or no field name has been started yet (the first
+    // line); a further piece of a field name that llhttp splits across
+    // callbacks is the same line. The line that would pass the limit fails the
+    // parse as the size bound above does.
+    if (req->in_value || req->field->size == 0)
+    {
+        if (req->header_count >= http_header_limit(req))
+        {
+            req->oversize_status = 431;   // Request Header Fields Too Large
+            return -1;
+        }
+
+        req->header_count++;
     }
 
     // A new field name begins. If a value callback completed the previous pair,

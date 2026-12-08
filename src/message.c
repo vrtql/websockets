@@ -17,9 +17,19 @@
  *
  * @param reader The MessagePack reader from which to parse the map.
  * @param map The map to populate with parsed key-value pairs.
+ * @param limit The largest number of entries accepted. A map with more is
+ *        not parsed: nothing is stored and false is returned.
  * @return True if the parsing was successful, false otherwise.
  */
-static bool msg_parse_map(mpack_reader_t* reader, vws_kvs* map);
+static bool msg_parse_map(mpack_reader_t* reader, vws_kvs* map, size_t limit);
+
+/**
+ * @brief The limit on entries per map in force for a message.
+ *
+ * @param msg The message.
+ * @return msg->max_entries, or VWS_MAX_MSG_ENTRIES when it is 0.
+ */
+static size_t msg_entry_limit(vrtql_msg* msg);
 
 /**
  * @brief Parses content from a MessagePack reader into a buffer.
@@ -47,6 +57,8 @@ vrtql_msg* vrtql_msg_new()
     msg->flags   = 0;
     msg->format  = VM_MPACK_FORMAT;
     msg->data    = NULL;
+
+    msg->max_entries = VWS_MAX_MSG_ENTRIES;
 
     vws_set_flag(&msg->flags, VM_MSG_VALID);
 
@@ -95,6 +107,8 @@ vrtql_msg* vrtql_msg_copy(vrtql_msg* original)
     copy->flags  = original->flags;
     copy->format = original->format;
     copy->data   = original->data;
+
+    copy->max_entries = original->max_entries;
 
     return copy;
 }
@@ -292,6 +306,9 @@ bool vrtql_msg_deserialize(vrtql_msg* msg, ucstr data, size_t length)
     // use to check if the data is MessagePack. Everything else is assumed to be
     // JSON.
 
+    // The largest number of entries accepted in each map
+    size_t limit = msg_entry_limit(msg);
+
     unsigned char magic_number = (unsigned char)(0x90u | 3);
     unsigned char first_byte   = (unsigned char)data[0];
 
@@ -312,14 +329,14 @@ bool vrtql_msg_deserialize(vrtql_msg* msg, ucstr data, size_t length)
 
         // Parse routing map
 
-        if (msg_parse_map(&reader, msg->routing) == false)
+        if (msg_parse_map(&reader, msg->routing, limit) == false)
         {
             return false;
         }
 
         // Parse header map
 
-        if (msg_parse_map(&reader, msg->headers) == false)
+        if (msg_parse_map(&reader, msg->headers, limit) == false)
         {
             return false;
         }
@@ -383,6 +400,14 @@ bool vrtql_msg_deserialize(vrtql_msg* msg, ucstr data, size_t length)
 
         if (routing && yyjson_is_obj(routing))
         {
+            if (yyjson_obj_size(routing) > limit)
+            {
+                vws.error(VE_RT, "Invalid JSON: routing has too many entries");
+                yyjson_doc_free(doc);
+
+                return false;
+            }
+
             yyjson_obj_iter_init(routing, &iter);
 
             while ((key = yyjson_obj_iter_next(&iter)))
@@ -415,6 +440,14 @@ bool vrtql_msg_deserialize(vrtql_msg* msg, ucstr data, size_t length)
 
         if (headers && yyjson_is_obj(headers))
         {
+            if (yyjson_obj_size(headers) > limit)
+            {
+                vws.error(VE_RT, "Invalid JSON: headers has too many entries");
+                yyjson_doc_free(doc);
+
+                return false;
+            }
+
             yyjson_obj_iter_init(headers, &iter);
             while ((key = yyjson_obj_iter_next(&iter)))
             {
@@ -667,7 +700,13 @@ vrtql_msg* vrtql_msg_recv(vws_cnx* c)
 // Utility functions
 //------------------------------------------------------------------------------
 
-bool msg_parse_map(mpack_reader_t* reader, vws_kvs* map)
+size_t msg_entry_limit(vrtql_msg* msg)
+{
+    return (msg->max_entries == 0) ? (size_t)VWS_MAX_MSG_ENTRIES
+                                   : msg->max_entries;
+}
+
+bool msg_parse_map(mpack_reader_t* reader, vws_kvs* map, size_t limit)
 {
     // Clear contents
     vws_kvs_clear(map);
@@ -688,6 +727,13 @@ bool msg_parse_map(mpack_reader_t* reader, vws_kvs* map)
     char* value;
 
     uint32_t count = mpack_tag_map_count(&tag);
+
+    // The count comes from the wire. Over the limit nothing is parsed.
+    if ((size_t)count > limit)
+    {
+        vws.error(VE_RT, "msg_parse_map: too many entries");
+        return false;
+    }
 
     while (count-- > 0)
     {
