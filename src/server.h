@@ -248,6 +248,20 @@ void address_pool_remove(address_pool* pool, int64_t index);
 #define VWS_PEER_CONNECT_TIMEOUT_MS 3000
 #endif
 
+// Pause (ms) before an outbound peer is dialled again after a dial that
+// failed. The pause is as long as the failed dial took, counted from the
+// moment the dial was queued to the pass of the loop that found it failed,
+// and is kept between these two values. So a peer that refuses at once is
+// tried again after the least pause, and a peer that keeps a dial waiting up
+// to its time limit takes at most half of one worker.
+#ifndef VWS_PEER_REDIAL_MIN_MS
+#define VWS_PEER_REDIAL_MIN_MS 200
+#endif
+
+#ifndef VWS_PEER_REDIAL_MAX_MS
+#define VWS_PEER_REDIAL_MAX_MS 3000
+#endif
+
 // Least time (ms) between two passes over the connections that are timed.
 #ifndef VWS_LIMIT_SWEEP_MS
 #define VWS_LIMIT_SWEEP_MS 200
@@ -422,6 +436,18 @@ typedef struct vws_peer
      * span, so it fires exactly once per span. Cleared with
      * first_unreachable_ts on the CONNECTED transition. */
     bool unrecoverable_reported;
+
+    /**< True from the moment a dial of this peer is queued until the loop
+     * has seen how it ended. Read and written by the loop thread only. */
+    bool dial_out;
+
+    /**< A time in monotonic ms (vws_now_ms) with two meanings, told apart by
+     * dial_out. While dial_out is true: the time the dial was queued. While
+     * dial_out is false: the time before which the peer is not dialled again
+     * (0 = dial at once; set to 0 on the CONNECTED transition, so a peer that
+     * was connected and is lost is dialled at once). Read and written by the
+     * loop thread only. */
+    uint64_t dial_ms;
 } vws_peer;
 
 struct vws_tcp_svr;

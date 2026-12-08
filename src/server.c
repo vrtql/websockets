@@ -1379,6 +1379,51 @@ static void peer_adopt_fail(vws_peer* peer)
     peer->state  = VWS_PEER_CLOSED;
 }
 
+// Loop thread only. Called for a peer in VWS_PEER_CLOSED: true when it may be
+// dialled in this pass.
+//
+// The first pass that finds a queued dial ended without a connection (the
+// probe failed, the connect function failed, or the socket was not adopted)
+// starts a pause and returns false. The pause is as long as that dial took,
+// not less than VWS_PEER_REDIAL_MIN_MS and not more than
+// VWS_PEER_REDIAL_MAX_MS. "Took" runs from the queueing of the dial to this
+// pass, so it holds the wait of the dial in the request queue and, when no
+// wake came with the failure, the time to the next pass as well.
+//
+// A peer that was never dialled, or that was connected since its last dial,
+// has dial_out false and dial_ms 0 and is dialled at once.
+static bool svr_peer_dial_due(vws_peer* peer, uint64_t now)
+{
+    if (peer->dial_out == true)
+    {
+        uint64_t pause = (now > peer->dial_ms) ? (now - peer->dial_ms) : 0;
+
+        if (pause < (uint64_t)VWS_PEER_REDIAL_MIN_MS)
+        {
+            pause = (uint64_t)VWS_PEER_REDIAL_MIN_MS;
+        }
+
+        if (pause > (uint64_t)VWS_PEER_REDIAL_MAX_MS)
+        {
+            pause = (uint64_t)VWS_PEER_REDIAL_MAX_MS;
+        }
+
+        peer->dial_out = false;
+        peer->dial_ms  = now + pause;
+
+        return false;
+    }
+
+    if (now >= peer->dial_ms)
+    {
+        return true;
+    }
+
+    // No pause is longer than VWS_PEER_REDIAL_MAX_MS. More than that still
+    // to wait means the clock went back (a replaced vws_now_ms): dial now.
+    return (peer->dial_ms - now) > (uint64_t)VWS_PEER_REDIAL_MAX_MS;
+}
+
 // Portable raw-descriptor close for the fd-adoption arms (the descriptor is
 // not owned by any vws_socket or uv handle at these sites).
 static void svr_close_fd(vws_sockfd_t fd)
@@ -1621,6 +1666,16 @@ void uv_thread(uv_async_t* handle)
                 server->peer_unrecoverable_cb(server, peer->info.cid);
             }
 
+            // The pause after a failed dial. It comes after the anchor block
+            // above, which runs on every pass while the peer is down, and
+            // ends this peer's turn only: a peer in CLOSED has nothing to do
+            // in the two branches below. The pause ends on a later pass; the
+            // 200 ms peer tick keeps running while a peer is offline.
+            if (svr_peer_dial_due(peer, unreach_now) == false)
+            {
+                continue;
+            }
+
             // Create queue element
             vws_svr_data* block;
             block = vws_svr_data_own( server,
@@ -1648,6 +1703,14 @@ void uv_thread(uv_async_t* handle)
             {
                 peer->state = VWS_PEER_CLOSED;
                 svr_data_dispose(block);
+            }
+            else
+            {
+                // The dial is out, queued at this time. Only this thread
+                // reads or writes the two members, so it does not matter
+                // that a worker may already have stored the dial's result.
+                peer->dial_out = true;
+                peer->dial_ms  = unreach_now;
             }
         }
 
@@ -1769,6 +1832,11 @@ void uv_thread(uv_async_t* handle)
             // measures from its own start, and re-arm the one-shot report.
             peer->first_unreachable_ts   = 0;
             peer->unrecoverable_reported = false;
+
+            // The dial ended in a connection: no pause is owed. When this
+            // connection is lost the peer is dialled at once.
+            peer->dial_out = false;
+            peer->dial_ms  = 0;
         }
 
         // Heartbeat liveness -- UP branch of the per-peer state gate. On an
