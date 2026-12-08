@@ -310,7 +310,13 @@ typedef enum
     // that was sent in full when it was handed over never has it, nor does
     // the write that starts a backlog, nor one queued before the peer has
     // had a turn.
-    VWS_SVR_STATE_WRITE_QUEUED = (1 << 22)
+    VWS_SVR_STATE_WRITE_QUEUED = (1 << 22),
+
+    // Set by the loop thread on a vws_svr_data the library makes itself and
+    // writes directly: a PING or PONG, a Close frame, the last reply before
+    // a close, the reply to the upgrade request. It is not host data: when
+    // it is not written it is freed and never given to data_lost_cb.
+    VWS_SVR_STATE_LIB_REPLY = (1 << 23)
 } vws_svr_state_flags_t;
 
 /** Connection ID. This is the index within the address pool that the
@@ -818,9 +824,23 @@ typedef struct vws_tcp_svr
     /**< User-defined callback for processing closed connection */
     vws_svr_cnx_close_cb cnx_close_cb;
 
-    /**< User-defined callback for processing data sent to a closed connection.
-     * If this is defined, the callback takes ownership of data and must see
-     * that it is dellocated with vws_svr_data_free().
+    /**< User-defined callback for a write that is not made. Loop thread.
+     * Host frames only: it is called for data the host queued for writing,
+     * never for a frame the library made itself (a PING or PONG, a Close
+     * frame, a reply before a close, the reply to the upgrade request);
+     * those are freed. It is called, in place of the write, for data
+     * addressed to
+     *   - a connection that is no longer in the pool,
+     *   - a connection that is closing but still in the pool, and
+     *   - a connection that is being closed because this write would take
+     *     its write queue over write_queue_cap (the close is started first).
+     * In the last two cases the cid still resolves; the connection must not
+     * be written to. The callback takes ownership of data and must see that
+     * it is deallocated with vws_svr_data_free(). It is called from inside
+     * the write path (the response drain, or a reply made while reading), so
+     * it must not write to the server directly from the callback; it may
+     * keep the data or queue work for later. If it is not set, the data is
+     * freed. Data already handed to libuv for writing is not reported.
      */
     vws_svr_data_lost_cb data_lost_cb;
 

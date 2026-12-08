@@ -662,6 +662,19 @@ static void svr_on_close(uv_handle_t* handle);
 static void svr_on_timer_close(uv_handle_t* handle);
 
 /**
+ * @brief Writes out a frame the library made itself.
+ *
+ * The data is marked VWS_SVR_STATE_LIB_REPLY and given to on_data_out(). Loop
+ * thread only.
+ *
+ * @param server The server.
+ * @param data The frame. Ownership passes to the write path.
+ *
+ * @ingroup ServerFunctions
+ */
+static void svr_lib_reply_out(vws_tcp_svr* server, vws_svr_data* data);
+
+/**
  * @brief Callback for reading data.
  *
  * This function is invoked when data is read from a client.
@@ -1827,7 +1840,7 @@ void uv_thread(uv_async_t* handle)
                     vws_svr_data* data  =
                         vws_svr_data_new(server, peer->info.cid, &frame);
 
-                    server->on_data_out(data, NULL);
+                    svr_lib_reply_out(server, data);
                     vws_buffer_free(frame);
 
                     c->ping_outstanding = true;
@@ -3518,6 +3531,31 @@ void svr_client_data_in(vws_svr_data* m, void* x)
 // svr_client_data_out).
 #define VWS_SVR_WRITE_CHARGE ((size_t)512)
 
+// Write out a frame the library made itself (loop thread). It is marked, so
+// that if it is not written it is freed and not taken for host data.
+static void svr_lib_reply_out(vws_tcp_svr* server, vws_svr_data* data)
+{
+    vws_set_flag(&data->flags, VWS_SVR_STATE_LIB_REPLY);
+    server->on_data_out(data, NULL);
+}
+
+// A write that will not be made is handed to the host, which then owns it
+// (see vws_tcp_svr.data_lost_cb). Host data only: a frame the library made
+// itself is freed. With no callback set everything is freed here.
+static void svr_data_lost(vws_svr_data* data, void* x)
+{
+    if (data->server->data_lost_cb != NULL &&
+        vws_is_flag(&data->flags, VWS_SVR_STATE_LIB_REPLY) == false)
+    {
+        data->server->data_lost_cb(data, x);
+    }
+    else
+    {
+        // Unhandled. Delete.
+        vws_svr_data_free(data);
+    }
+}
+
 void svr_client_data_out(vws_svr_data* data, void* x)
 {
     if (data->size == 0)
@@ -3537,17 +3575,7 @@ void svr_client_data_out(vws_svr_data* data, void* x)
     if (ptr == 0)
     {
         // Connection no longer exists.
-
-        // Call user-defined loop callback if defined
-        if (data->server->data_lost_cb != NULL)
-        {
-            data->server->data_lost_cb(data, x);
-        }
-        else
-        {
-            // Unhandled. Delete.
-            vws_svr_data_free(data);
-        }
+        svr_data_lost(data, x);
 
         return;
     }
@@ -3556,14 +3584,15 @@ void svr_client_data_out(vws_svr_data* data, void* x)
     uv_stream_t* handle = cnx->handle;
 
     // If the connection is already being torn down (a prior shed, or a normal
-    // close in flight), drop this message: uv_write on a closing handle is
-    // invalid and a second uv_close would abort libuv. The cid lingers in the
-    // pool until svr_on_close runs, so without this guard the responses still
-    // queued to a just-shed cid would each re-enter the shed below and double-
-    // close. 
+    // close in flight), this message is not written: uv_write on a closing
+    // handle is invalid and a second uv_close would abort libuv. The cid
+    // lingers in the pool until svr_on_close runs, so without this guard the
+    // responses still queued to a just-shed cid would each re-enter the shed
+    // below and double-close. The message goes the same way as one for a
+    // connection that is no longer in the pool.
     if (uv_is_closing((uv_handle_t*)handle))
     {
-        vws_svr_data_free(data);
+        svr_data_lost(data, x);
         return;
     }
 
@@ -3604,8 +3633,6 @@ void svr_client_data_out(vws_svr_data* data, void* x)
                   "(%zu queued in %zu writes + %zu > %zu cap) -- shedding cid",
                   queued, cnx->writes_pending, data->size, cap);
 
-        vws_svr_data_free(data);
-
         // Force-close DIRECTLY on the loop thread (we are on it) via uv_close ->
         // svr_on_close -> on_disconnect (bindings release -> the existing
         // per-message M2 refused NACK to each pending sender). NOT the
@@ -3614,6 +3641,11 @@ void svr_client_data_out(vws_svr_data* data, void* x)
         // the loop thread would block in queue_push while the producer also
         // blocks pushing -> hang. Direct uv_close has no queue round-trip.
         vws_tcp_svr_uv_close(cnx->server, (uv_handle_t*)handle);
+
+        // The close comes first, then the message that was not written is
+        // handed over: whoever takes it sees a connection that is already
+        // closing. It must not be touched here afterwards.
+        svr_data_lost(data, x);
 
         return;
     }
@@ -3816,7 +3848,7 @@ static void svr_cnx_reply_and_close(vws_svr_cnx* cnx, vws_svr_data* reply)
     uv_read_stop(cnx->handle);
 
     vws_set_flag(&reply->flags, VWS_SVR_STATE_CLOSE_AFTER_WRITE);
-    cnx->server->on_data_out(reply, NULL);
+    svr_lib_reply_out(cnx->server, reply);
 }
 
 //------------------------------------------------------------------------------
@@ -4391,7 +4423,7 @@ void ws_svr_process_frame(vws_cnx* c, vws_frame* f)
             // (close-after-flush).
             // Mike-approved 2026-07-16.
             vws_set_flag(&response->flags, VWS_SVR_STATE_CLOSE_AFTER_WRITE);
-            cnx->server->on_data_out(response, NULL);
+            svr_lib_reply_out(cnx->server, response);
 
             // Free buffer
             vws_buffer_free(buffer);
@@ -4509,7 +4541,7 @@ void ws_svr_process_frame(vws_cnx* c, vws_frame* f)
             // [vws SV2] Loop-thread direct write -- see the CLOSE_FRAME arm.
             vws_svr_data* response;
             response = vws_svr_data_new(cnx->server, cnx->cid, &buffer);
-            cnx->server->on_data_out(response, NULL);
+            svr_lib_reply_out(cnx->server, response);
 
             // Free buffer
             vws_buffer_free(buffer);
@@ -4883,7 +4915,7 @@ static void ws_svr_process_input(vws_svr_cnx* cnx)
                 reply = vws_svr_data_new(cnx->server, cnx->cid, &http);
 
                 // Send directly out as we are in uv_thread()
-                cnx->server->on_data_out(reply, NULL);
+                svr_lib_reply_out(cnx->server, reply);
 
                 // Cleanup. Buffer data was passed to reply.
                 vws_buffer_free(http);
