@@ -303,10 +303,13 @@ typedef enum
     // request as answered (vws_svr_cnx.http_open) and frees the block.
     VWS_SVR_STATE_HTTP_DONE = (1 << 21),
 
-    // Set by the loop thread on a written vws_svr_data that libuv could not
-    // send at once: the write is in the stream's write queue and is counted
-    // in vws_svr_cnx.writes_pending until its completion callback runs. A
-    // write that was sent in full when it was handed over never has it.
+    // Set by the loop thread on a written vws_svr_data that is charged: it
+    // went into the stream's write queue behind a backlog the peer has
+    // already had a turn at (see svr_client_data_out). It is counted in
+    // vws_svr_cnx.writes_pending until its completion callback runs. A write
+    // that was sent in full when it was handed over never has it, nor does
+    // the write that starts a backlog, nor one queued before the peer has
+    // had a turn.
     VWS_SVR_STATE_WRITE_QUEUED = (1 << 22)
 } vws_svr_state_flags_t;
 
@@ -531,12 +534,19 @@ typedef struct vws_svr_cnx
     uint32_t       http_open;
     uint64_t       http_clock_ms;
 
-    /**< Writes for this connection that libuv could not send at once and
-     * still holds in the stream's write queue (loop thread only). Each one
-     * counts a fixed charge against write_queue_cap on top of its bytes. A
-     * write that was sent in full when it was handed over is never counted,
-     * although its completion callback also runs later. */
+    /**< Charged writes for this connection (loop thread only): writes still
+     * in the stream's write queue that were queued behind a backlog the peer
+     * had already had a turn at. Each one counts a fixed charge against
+     * write_queue_cap on top of its bytes. Not counted: a write that was
+     * sent in full when it was handed over (although its completion callback
+     * also runs later), the write that starts a backlog, and a write queued
+     * before the peer has had a turn. Their bytes still count. */
     size_t         writes_pending;
+
+    /**< vws_tcp_svr.loop_epoch when the stream's write queue last went from
+     * empty to not empty (loop thread only). Meaningful only while the
+     * write queue is not empty. */
+    uint64_t       stall_epoch;
 
 } vws_svr_cnx;
 
@@ -898,6 +908,14 @@ typedef struct vws_tcp_svr
      * above the built-in 64 MiB frame cap has no effect. */
     size_t unauth_max_message_size;
     size_t unauth_max_frame_size;
+
+    /**< Counts the iterations of the loop (loop thread only): stepped once
+     * per iteration, after the poll, by epoch_check. Two callbacks that see
+     * the same value run in the same iteration. */
+    uint64_t loop_epoch;
+
+    /**< The handle that steps loop_epoch */
+    uv_check_t* epoch_check;
 } vws_tcp_svr;
 
 /**

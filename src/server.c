@@ -652,7 +652,8 @@ static void svr_on_close(uv_handle_t* handle);
 /**
  * @brief Callback for handle closure.
  *
- * This function is invoked when a peer_timer handle is closed.
+ * This function is invoked when a peer_timer handle is closed. The
+ * epoch_check handle is closed through it as well.
  *
  * @param handle The handle that was closed.
  *
@@ -1114,6 +1115,25 @@ static vws_svr_data* queue_pop(vws_svr_queue* queue);
  * @ingroup QueueGroup
  */
 static bool queue_empty(vws_svr_queue* queue);
+
+//------------------------------------------------------------------------------
+// Loop epoch
+//------------------------------------------------------------------------------
+
+// Runs once per loop iteration, after the poll: every callback of the next
+// iteration sees a new vws_tcp_svr.loop_epoch.
+static void svr_epoch_check_callback(uv_check_t* handle)
+{
+    vws_tcp_svr* s = (vws_tcp_svr*)handle->data;
+
+    // tcp_svr_dtor stops the handle and clears data before it closes it.
+    if (s == NULL)
+    {
+        return;
+    }
+
+    s->loop_epoch++;
+}
 
 //------------------------------------------------------------------------------
 // Peer timer
@@ -3278,6 +3298,13 @@ vws_tcp_svr* tcp_svr_ctor(vws_tcp_svr* svr, int nt, int backlog, int queue_size)
     svr->peer_timer = vws.malloc(sizeof(uv_timer_t));
     uv_timer_init(svr->loop, svr->peer_timer);
 
+    // Step loop_epoch once per loop iteration (see svr_client_data_out)
+    svr->loop_epoch  = 0;
+    svr->epoch_check = vws.malloc(sizeof(uv_check_t));
+    uv_check_init(svr->loop, svr->epoch_check);
+    svr->epoch_check->data = svr;
+    uv_check_start(svr->epoch_check, svr_epoch_check_callback);
+
     return svr;
 }
 
@@ -3343,6 +3370,12 @@ void tcp_svr_dtor(vws_tcp_svr* svr)
     uv_timer_stop(svr->peer_timer);
     svr->peer_timer->data = NULL;
     uv_close((uv_handle_t*)svr->peer_timer, svr_on_timer_close);
+
+    // Close the epoch check the same way: stop, clear data, close. The close
+    // callback frees the handle (data is NULL, so nothing else).
+    uv_check_stop(svr->epoch_check);
+    svr->epoch_check->data = NULL;
+    uv_close((uv_handle_t*)svr->epoch_check, svr_on_timer_close);
 
     //> Shutdown libuv
 
@@ -3556,11 +3589,11 @@ void svr_client_data_out(vws_svr_data* data, void* x)
 
     size_t queued = uv_stream_get_write_queue_size(handle);
 
-    // Each write waiting in the queue is held in memory with its own
+    // Each charged write waiting in the queue is held in memory with its own
     // bookkeeping, whatever its size, so it counts a fixed charge on top of
-    // its bytes. Only writes that libuv could not send at once are counted
-    // (see the end of this function). The write being added is charged once
-    // it is queued: with nothing queued the test is on the bytes alone, which
+    // its bytes. Which queued writes are charged is decided at the end of
+    // this function. The write being added is charged, if at all, once it is
+    // queued: with nothing queued the test is on the bytes alone, which
     // keeps the floor above (one max-size message is never shed).
     size_t held = queued + cnx->writes_pending * VWS_SVR_WRITE_CHARGE;
 
@@ -3619,13 +3652,42 @@ void svr_client_data_out(vws_svr_data* data, void* x)
     // the peer took all of them the queue is empty again here: the write is
     // done, only its callback is still to come, and it is not counted. So a
     // long run of writes to a peer that keeps reading adds no charge, however
-    // many of them one pass of the loop hands over. If bytes are left, this
-    // write is in the queue, behind any earlier ones: it is counted and
-    // flagged, and svr_on_write_complete() counts it down by the flag.
+    // many of them one pass of the loop hands over.
+    //
+    // If bytes are left, this write is in the queue, behind any earlier
+    // ones. Whether it is charged depends on whether the peer has had a turn
+    // at the backlog it joins:
+    //
+    //   - A burst queued before the peer had a turn is NOT charged. Behind a
+    //     queue that is not empty libuv only appends; it sends again from
+    //     the poll of a later loop iteration. So inside one iteration, and
+    //     into the next (where this callback may run before the stream's
+    //     own), the peer has had no chance to take anything, however many
+    //     writes are handed over. A Peer's outgoing data is preserved: such
+    //     a burst is never a reason to close the connection on its count.
+    //     For that burst the memory held per connection is bounded by the
+    //     byte cap alone, which still holds for every write.
+    //
+    //   - Once the queue has stood not empty for 2 loop iterations the peer
+    //     has had a full poll and has not taken what was there. Every write
+    //     added from then on, until the queue is empty again, is counted and
+    //     flagged, and svr_on_write_complete() counts it down by the flag.
+    //
+    // The write that takes the queue from empty to not empty starts the
+    // backlog: it records the iteration and is not counted itself.
     if (uv_stream_get_write_queue_size(handle) > 0)
     {
-        vws_set_flag(&data->flags, VWS_SVR_STATE_WRITE_QUEUED);
-        cnx->writes_pending++;
+        vws_tcp_svr* server = cnx->server;
+
+        if (queued == 0)
+        {
+            cnx->stall_epoch = server->loop_epoch;
+        }
+        else if (server->loop_epoch - cnx->stall_epoch >= 2)
+        {
+            vws_set_flag(&data->flags, VWS_SVR_STATE_WRITE_QUEUED);
+            cnx->writes_pending++;
+        }
     }
 }
 
@@ -3650,6 +3712,7 @@ vws_svr_cnx* svr_cnx_new(vws_tcp_svr* s, uv_stream_t* handle)
 
     // No write is pending
     cnx->writes_pending = 0;
+    cnx->stall_epoch    = 0;
 
     vws_cid_clear(&cnx->cid);
 
@@ -3966,8 +4029,9 @@ void svr_on_write_complete(uv_write_t* req, int status)
     // The same lookup counts a queued write down. Every write that uv_write()
     // accepted ends here once, whatever the status, and the ones that were
     // counted carry VWS_SVR_STATE_WRITE_QUEUED, so writes_pending is the
-    // number of writes still in the stream's write queue. On a miss the
-    // connection is gone and there is no count to keep.
+    // number of charged writes still in the stream's write queue (a queued
+    // write that was not charged has no flag and is not counted down). On a
+    // miss the connection is gone and there is no count to keep.
     uintptr_t ptr = address_pool_get(data->server->cpool, data->cid.key);
 
     if (ptr != 0)
