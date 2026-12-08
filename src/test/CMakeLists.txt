@@ -843,6 +843,12 @@ if(BUILD_SERVER)
   add_test(NAME test_svr_bindfail COMMAND test_svr_bindfail)
   add_dependencies(test_svr_bindfail static_test_lib static_lib)
 
+  add_custom_target(test_svr_bindfail_leakcheck
+    COMMAND valgrind --quiet --leak-check=full
+            --errors-for-leak-kinds=definite --error-exitcode=9
+            --suppressions=${VWS_VALGRIND_SUPPRESS} ./test_svr_bindfail )
+  add_dependencies(test_svr_bindfail_leakcheck test_svr_bindfail)
+
   # Message-reassembly cap: a peer must not grow the per-connection reassembly
   # queue without bound (fin-less continuation flood). RED #includes server.c;
   # floods ws_svr_process_frame past the aggregate cap and requires a 1009 close

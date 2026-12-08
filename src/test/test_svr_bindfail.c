@@ -1,34 +1,18 @@
-// test_svr_bindfail.c — server.c bind/listen-failure exposes NO failure
-// state.
+// test_svr_bindfail.c -- a failed bind is reported by the server state.
 //
-// BUG: vws_tcp_svr_run sets server->state = VS_RUNNING only at server.c:1298,
-// AFTER a successful bind+listen. On uv_tcp_bind failure it `return -1`
-// (server.c:1275) and on uv_listen failure `return -1` (server.c:1285) WITHOUT
-// setting any failure state. The enum (server.h) has only VS_RUNNING(0) /
-// VS_HALTING(1) / VS_HALTED(2) — no VS_FAILED — and the ctor initializes
-// state = VS_HALTED. So after a failed run() the state is still VS_HALTED,
-// INDISTINGUISHABLE from a server that simply hasn't started. vws_tcp_svr_state
-// gives a caller no way to tell "bind failed" from "not started yet".
+// The cell holds a port with a raw listening socket, then runs a server on the
+// same port. vws_tcp_svr_run() fails the bind and returns -1 at once, before
+// the loop; the state must then be VS_FAILED (3), not VS_HALTED (2), the state
+// of a server that has not been started. A caller that polls the state can
+// so tell a failed start from one not yet made.
 //
-// Consumer manifestation: vsa Broker::start polls
-//   while (!vws_tcp_svr_is_running(svr)) millisleep;   (broker.cpp:830)
-// is_running is true ONLY for VS_RUNNING, so on bind failure it spins forever
-// (signals masked -> only SIGKILL). This RED is the vws half: prove run()
-// returns -1 synchronously yet exposes no failure signal.
+// Teardown is the library's own: run() made the worker pool before the bind,
+// so the cell calls vws_tcp_svr_stop(), which takes its failed-start arm
+// (joins the workers, leaves the state VS_HALTED, no wait), checks VS_HALTED,
+// then frees the server. Watchdog alarm.
 //
-// RED SHAPE (pure-vws, PG-INDEPENDENT, bounded): hold a port with a raw
-// listening socket, then vws_tcp_svr_run(server, host, sameport) fails the bind
-// and returns -1 BEFORE the uv_run loop. Assert the post-fail state is a
-// distinct failure value (VS_FAILED == 3). On the buggy build state stays
-// VS_HALTED(2) == the ctor value the test captures up front -> assertion fires
-// (RED). On the fixed build (VS_FAILED set before both return -1) it is 3 (GREEN)
-// and a bounded poller can break.
-//
-// SELF-BOUNDING: run() spawns the worker pool BEFORE the bind (server.c:1242),
-// so the failed run leaves workers blocked; the cell release/joins them
-// (mirrors SP5). Watchdog alarm. No unbounded/backgrounded server. (State-only
-// assertion test — NOT run under LSan; the bind-fail listen-socket/ci resource
-// leak is a separate out-of-scope observation.)
+// The target test_svr_bindfail_leakcheck runs this program under valgrind
+// (definite leaks are errors, exit code 9).
 
 #define CTEST_MAIN
 #include "ctest.h"
@@ -48,8 +32,8 @@
 
 static const int WATCHDOG_SECONDS = 30;
 
-// Enum values are literals here so the ONE test compiles against BOTH the buggy
-// source (no VS_FAILED symbol yet) and the fixed source. Post-fix VS_FAILED==3.
+// The two states as literal numbers, as the header text names them
+// (VS_HALTED == 2, VS_FAILED == 3).
 #define ST_HALTED 2
 #define ST_FAILED 3
 
@@ -72,25 +56,6 @@ static int hold_port(int* port)
     return fd;
 }
 
-// run() spawned the worker pool before the failed bind. Release + join them —
-// bounded teardown, no orphan threads (mirrors SP5's release_and_join_workers).
-static void release_and_join_workers(vws_tcp_svr* s)
-{
-    s->state = VS_HALTING;
-    uv_mutex_lock(&s->requests.mutex);
-    s->requests.state = VS_HALTING;
-    uv_cond_broadcast(&s->requests.cond);
-    uv_mutex_unlock(&s->requests.mutex);
-    uv_mutex_lock(&s->responses.mutex);
-    s->responses.state = VS_HALTING;
-    uv_cond_broadcast(&s->responses.cond);
-    uv_mutex_unlock(&s->responses.mutex);
-    for (int i = 0; i < s->pool_size; i++)
-    {
-        uv_thread_join(&s->threads[i]);
-    }
-}
-
 CTEST(svr_bindfail, no_failure_state)
 {
     alarm(WATCHDOG_SECONDS);
@@ -103,23 +68,25 @@ CTEST(svr_bindfail, no_failure_state)
     vws_tcp_svr* s = vws_tcp_svr_new(2, 0, 0);
     ASSERT_TRUE(s != NULL);
 
-    // Confirm the ctor initial state the bug leaves untouched on failure.
+    // The state of a server that has not been started.
     uint8_t s0 = vws_tcp_svr_state(s);
     ASSERT_EQUAL(ST_HALTED, s0);
 
-    // Synchronous failure: uv_tcp_bind hits EADDRINUSE -> return -1 (server.c
-    // :1275), BEFORE the uv_run loop. No blocking on the caller.
+    // The port is held, so the bind fails: run returns -1 at once, before
+    // the loop.
     int rc = vws_tcp_svr_run(s, "127.0.0.1", port);
     ASSERT_EQUAL(-1, rc);
 
-    // THE ASSERTION. Buggy: state still ST_HALTED(2) == s0 -> no failure signal
-    // -> 2 != 3 fires (RED). Fixed: ST_FAILED(3) -> passes (GREEN), and a bounded
-    // is_running/state poller can break instead of spinning forever.
+    // The state after the failed bind is VS_FAILED, not the VS_HALTED of a
+    // server that has not been started.
     uint8_t s1 = vws_tcp_svr_state(s);
     ASSERT_EQUAL(ST_FAILED, s1);
 
-    // Bounded teardown of the worker pool the failed run left running.
-    release_and_join_workers(s);
+    // Teardown: stop takes its failed-start arm (joins the workers, leaves
+    // VS_HALTED), then the server is freed.
+    vws_tcp_svr_stop(s);
+    ASSERT_EQUAL(ST_HALTED, vws_tcp_svr_state(s));
+    vws_tcp_svr_free(s);
     close(hold);
 
     alarm(0);
