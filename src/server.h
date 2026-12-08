@@ -1329,7 +1329,9 @@ typedef struct vws_svr
     /**< Callback function HTTP read (not websocket upgrade) */
     vws_svr_http_read on_http_read;
 
-    /**< Callback function HTTP request (not websocket upgrade) */
+    /**< Callback function HTTP request (not websocket upgrade). When it is
+     * NULL (the default) the server handles no plain HTTP request: a complete
+     * request that is not an upgrade closes the connection, with no reply. */
     vws_svr_process_http_req process_http;
 
     /**< Optional callback invoked after HTTP-to-WebSocket upgrade */

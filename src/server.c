@@ -4342,9 +4342,10 @@ int ws_svr_on_http_read(vws_svr_cnx* cnx)
         }
         else
         {
-            // No HTTP processing function defined. Since we take ownership of
-            // message to we must up clean up.
-            vws_http_msg_free(cnx->http);
+            // No HTTP processing function defined: this server does not
+            // handle plain HTTP requests. The request stays with the
+            // connection, which the caller closes, and is freed with it.
+            return -1;
         }
 
         // By returning 1 we tell the caller we handled the request and took
