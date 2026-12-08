@@ -2902,19 +2902,22 @@ void vws_tcp_svr_inetd_stop(vws_tcp_svr* server)
 // separate decision rather than changed here.
 
 // The probe connect of svr_resolve(), on a socket already in non-blocking
-// mode. It waits for the outcome in slices of 100 ms and reads the server
-// state between slices, so that a worker waiting on a peer that does not
-// answer leaves as soon as the server is stopped. No time limit is added:
-// the operating system ends an unanswered attempt as it does for a blocking
-// connect, and the result is the same. Same steps as connect_to_host_timed()
-// in socket.c (in-progress test, poll, SO_ERROR).
+// mode. It waits for the outcome in slices of at most 100 ms and reads the
+// server state between slices, so that a worker waiting on a peer that does
+// not answer leaves as soon as the server is stopped. The wait also ends at
+// the time until (monotonic ms, vws_now_ms()): an attempt not answered by
+// then counts as a failed connect, with the error set to "timed out". The
+// caller closes the socket, which ends the attempt. Same steps as
+// connect_to_host_timed() in socket.c (in-progress test, poll, SO_ERROR).
 //
-// Returns 1 when connected, 0 when the connect failed, -1 when the wait was
-// ended because the server is halting (nothing failed).
+// Returns 1 when connected, 0 when the connect failed or was not answered by
+// until, -1 when the wait was ended because the server is halting (nothing
+// failed).
 static int svr_probe_connect( vws_tcp_svr* server,
                               vws_sockfd_t sockfd,
                               const struct sockaddr* addr,
-                              size_t addrlen )
+                              size_t addrlen,
+                              uint64_t until )
 {
 #if defined(__windows__)
 
@@ -2944,11 +2947,28 @@ static int svr_probe_connect( vws_tcp_svr* server,
 
     while (true)
     {
-        // Only a stop ends the wait early (the test the worker loop makes).
+        // A stop ends the wait first (the test the worker loop makes).
         if (server->state == VS_HALTING || svr_stop_called(server))
         {
             return -1;
         }
+
+        // The time for this attempt is over: a failed connect
+        uint64_t now = vws_now_ms();
+
+        if (now >= until)
+        {
+#if defined(__windows__)
+            WSASetLastError(WSAETIMEDOUT);
+#else
+            errno = ETIMEDOUT;
+#endif
+            return 0;
+        }
+
+        // A slice of at most 100 ms, and never past the end time
+        uint64_t left  = until - now;
+        int      slice = (left < 100) ? (int)left : 100;
 
         struct pollfd pfd;
 
@@ -2958,7 +2978,7 @@ static int svr_probe_connect( vws_tcp_svr* server,
 
 #if defined(__windows__)
 
-        int rc = WSAPoll(&pfd, 1, 100);
+        int rc = WSAPoll(&pfd, 1, slice);
 
         if (rc < 0)
         {
@@ -2967,7 +2987,7 @@ static int svr_probe_connect( vws_tcp_svr* server,
 
 #else
 
-        int rc = poll(&pfd, 1, 100);
+        int rc = poll(&pfd, 1, slice);
 
         if (rc < 0)
         {
@@ -3053,8 +3073,32 @@ bool svr_resolve(vws_tcp_svr* server, cstr host, int port)
         return false;
     }
 
+    // One time limit for the probe of this peer. It runs from here (the name
+    // lookup is outside it) and is shared among the addresses not yet tried,
+    // so that one address that does not answer cannot use all of it.
+    uint64_t limit_ms = svr_limit_ms( server->peer_connect_timeout_ms,
+                                      VWS_PEER_CONNECT_TIMEOUT_MS );
+    uint64_t deadline = vws_now_ms() + limit_ms;
+
+    size_t n = 0;
     for (res = res0; res; res = res->ai_next)
     {
+        n++;
+    }
+
+    size_t i = 0;
+    for (res = res0; res; res = res->ai_next, i++)
+    {
+        uint64_t now = vws_now_ms();
+
+        if (now >= deadline)
+        {
+            break; // No time left for a further address
+        }
+
+        uint64_t share = (deadline - now) / (uint64_t)(n - i);
+        uint64_t until = now + (share > 0 ? share : 1);
+
         sockfd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
 
         if (sockfd == VWS_INVALID_SOCKET)
@@ -3087,7 +3131,8 @@ bool svr_resolve(vws_tcp_svr* server, cstr host, int port)
             rc = svr_probe_connect( server,
                                     sockfd,
                                     res->ai_addr,
-                                    (size_t)res->ai_addrlen );
+                                    (size_t)res->ai_addrlen,
+                                    until );
         }
 
         if (rc != 1)
@@ -3277,6 +3322,7 @@ vws_tcp_svr* tcp_svr_ctor(vws_tcp_svr* svr, int nt, int backlog, int queue_size)
     svr->http_header_timeout_ms     = 0;
     svr->http_idle_timeout_ms       = 0;
     svr->http_body_timeout_ms       = 0;
+    svr->peer_connect_timeout_ms    = 0;
     atomic_init(&svr->connections, 0);
     svr->connections_limit          = 0;
     svr->connections_refused        = 0;

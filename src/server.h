@@ -242,6 +242,12 @@ void address_pool_remove(address_pool* pool, int64_t index);
 #define VWS_HTTP_BODY_TIMEOUT_MS 30000
 #endif
 
+// Time (ms) for the probe connect to an outbound peer to be answered, all
+// addresses of the peer together (see vws_tcp_svr.peer_connect_timeout_ms).
+#ifndef VWS_PEER_CONNECT_TIMEOUT_MS
+#define VWS_PEER_CONNECT_TIMEOUT_MS 3000
+#endif
+
 // Least time (ms) between two passes over the connections that are timed.
 #ifndef VWS_LIMIT_SWEEP_MS
 #define VWS_LIMIT_SWEEP_MS 200
@@ -895,6 +901,16 @@ typedef struct vws_tcp_svr
     int http_header_timeout_ms;
     int http_idle_timeout_ms;
     int http_body_timeout_ms;
+
+    /**< Limit (ms) on the probe connect a worker makes to an outbound peer
+     * before the peer's connect function is called. The time runs from the
+     * end of the name lookup and is shared among the addresses of the peer:
+     * each address gets an equal part of the time left when its turn comes.
+     * A probe not answered within the limit counts as a failed connect: the
+     * peer stays VWS_PEER_CLOSED and is dialled again on a later pass of the
+     * loop. The name lookup itself is not timed. 0 (or less) = the default
+     * VWS_PEER_CONNECT_TIMEOUT_MS. */
+    int peer_connect_timeout_ms;
 
     /**< Entries in the connection table now. Written by the loop thread only;
      * read by vws_tcp_svr_adopt() on any thread. */
