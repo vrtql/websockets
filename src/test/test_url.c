@@ -295,6 +295,129 @@ CTEST(url, parse_at_in_query_no_path)
     url_free(u);
 }
 
+// A URL with a query or a fragment and no path ("http://h?k=v") parses like
+// the same URL with the path "/" written out ("http://h/?k=v"): the authority
+// ends at the first '/', '?' or '#', and what follows is kept as the query or
+// the fragment of the path "/". Each row gives the two spellings and the parts
+// both must give. NULL means the member must be NULL.
+typedef struct
+{
+    const char* no_path;
+    const char* with_path;
+    const char* auth;
+    const char* hostname;
+    const char* host;
+    const char* port;
+    const char* path;
+    const char* pathname;
+    const char* search;
+    const char* query;
+    const char* hash;
+} url_parts_t;
+
+static const url_parts_t NO_PATH_CASES[] = {
+    { "http://h?k=v", "http://h/?k=v",
+      NULL, "h", "h", NULL, "/?k=v", "/", "?k=v", "k=v", NULL },
+    { "http://h#f", "http://h/#f",
+      NULL, "h", "h", NULL, "/#f", "/", NULL, NULL, "#f" },
+    { "http://h:80?k=v", "http://h:80/?k=v",
+      NULL, "h:80", "h", "80", "/?k=v", "/", "?k=v", "k=v", NULL },
+    { "http://u@h?k=v", "http://u@h/?k=v",
+      "u", "h", "h", NULL, "/?k=v", "/", "?k=v", "k=v", NULL },
+    { "http://h?k=v#f", "http://h/?k=v#f",
+      NULL, "h", "h", NULL, "/?k=v#f", "/", "?k=v", "k=v", "#f" },
+    { "http://api.host?key=a@b", "http://api.host/?key=a@b",
+      NULL, "api.host", "api.host", NULL, "/?key=a@b", "/", "?key=a@b",
+      "key=a@b", NULL },
+    { "http://h?next=/x", "http://h/?next=/x",
+      NULL, "h", "h", NULL, "/?next=/x", "/", "?next=/x", "next=/x", NULL },
+};
+
+static const char* url_show(const char* s)
+{
+    return (s != NULL) ? s : "(null)";
+}
+
+// Parse one spelling of a row and compare every part. The parts are printed
+// first, so a failed cell shows the whole parse and not only the first
+// difference.
+static void url_check_parts(const url_parts_t* e, const char* input)
+{
+    char href[64];
+    snprintf(href, sizeof(href), "%s", input);
+
+    g_malloc_fill = 1;
+    url_data_t* u = url_parse(href);
+    g_malloc_fill = 0;
+
+    ASSERT_NOT_NULL(u);
+    fprintf(stderr,
+            "\n  [%s] auth=[%s] hostname=[%s] host=[%s] port=[%s] path=[%s]"
+            " pathname=[%s] search=[%s] query=[%s] hash=[%s]\n",
+            input, url_show(u->auth), url_show(u->hostname), url_show(u->host),
+            url_show(u->port), url_show(u->path), url_show(u->pathname),
+            url_show(u->search), url_show(u->query), url_show(u->hash));
+
+    ASSERT_STR(e->hostname, u->hostname);
+    ASSERT_STR(e->host, u->host);
+    ASSERT_STR(e->port, u->port);
+    ASSERT_STR(e->auth, u->auth);
+    ASSERT_STR(e->path, u->path);
+    ASSERT_STR(e->pathname, u->pathname);
+    ASSERT_STR(e->search, u->search);
+    ASSERT_STR(e->query, u->query);
+    ASSERT_STR(e->hash, u->hash);
+    ASSERT_STR(input, u->href);
+
+    url_free(u);
+}
+
+// Control: every row, spelled with the path "/". This is the parse the
+// no-path cells below are held to.
+CTEST(url, parse_with_path_control)
+{
+    for (size_t i = 0; i < sizeof(NO_PATH_CASES) / sizeof(NO_PATH_CASES[0]); i++)
+    {
+        url_check_parts(&NO_PATH_CASES[i], NO_PATH_CASES[i].with_path);
+    }
+}
+
+// One cell per row for the no-path spelling, so each row reports on its own.
+CTEST(url, parse_no_path_query)
+{
+    url_check_parts(&NO_PATH_CASES[0], NO_PATH_CASES[0].no_path);
+}
+
+CTEST(url, parse_no_path_fragment)
+{
+    url_check_parts(&NO_PATH_CASES[1], NO_PATH_CASES[1].no_path);
+}
+
+CTEST(url, parse_no_path_port_query)
+{
+    url_check_parts(&NO_PATH_CASES[2], NO_PATH_CASES[2].no_path);
+}
+
+CTEST(url, parse_no_path_auth_query)
+{
+    url_check_parts(&NO_PATH_CASES[3], NO_PATH_CASES[3].no_path);
+}
+
+CTEST(url, parse_no_path_query_fragment)
+{
+    url_check_parts(&NO_PATH_CASES[4], NO_PATH_CASES[4].no_path);
+}
+
+CTEST(url, parse_no_path_at_in_query)
+{
+    url_check_parts(&NO_PATH_CASES[5], NO_PATH_CASES[5].no_path);
+}
+
+CTEST(url, parse_no_path_slash_in_query)
+{
+    url_check_parts(&NO_PATH_CASES[6], NO_PATH_CASES[6].no_path);
+}
+
 CTEST(url, get_hostname_ssh)
 {
     // url_get_hostname is_ssh true-branch (line 261-262): ':' host delimiter.
