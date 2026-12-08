@@ -1116,6 +1116,17 @@ void vws_tcp_svr_uv_close(vws_tcp_svr* server, uv_handle_t* handle);
  * leave the state VS_HALTED and return (see vws_tcp_svr_run()). If that
  * happens while this call is still waiting, it returns without the error.
  *
+ * If this call stops waiting while such a thread is finishing the stop, the
+ * thread still finishes it and returns, also when its start failed. The
+ * state can read VS_HALTED before that thread has returned: this call puts
+ * VS_HALTED back on a server that was not running when it was called. The
+ * free functions test the state only, so the caller joins the thread that
+ * runs the server before it frees the server; a free before that join is
+ * not refused and destroys what the thread is still using.
+ *
+ * Nothing ends a thread that does not come back from its start (it never
+ * reaches the point where it sets VS_RUNNING): a join of it waits as long.
+ *
  * @param server The server to stop.
  */
 void vws_tcp_svr_stop(vws_tcp_svr* server);

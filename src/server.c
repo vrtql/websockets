@@ -1185,6 +1185,24 @@ static void svr_limit_sweep_arm(vws_tcp_svr* server)
 // Threads
 //------------------------------------------------------------------------------
 
+// True when vws_tcp_svr_stop() has been called on the server. Every stop
+// sets requests.state to VS_HALTING, and only queue_destroy() puts it
+// back: in svr_shutdown() when a thread that runs the server finishes
+// the stop, otherwise in the free. So it also stays true after a stop
+// that ended without svr_shutdown() (the failed-start arm, or a stop on
+// a server that is never run); a server on which a stop has been called
+// does not run again, so that is what its callers need.
+//
+// The thread that runs the server and its workers use this to finish a stop,
+// together with the server state. The server state alone does not say it: a
+// stop that gives up waiting on a server that was not running when it was
+// called puts VS_HALTED back, and it can do so at any moment while a thread
+// that arrived in the meantime is finishing that stop.
+static bool svr_stop_called(vws_tcp_svr* server)
+{
+    return (server->requests.state == VS_HALTING);
+}
+
 void worker_thread(void* arg)
 {
     vws_tcp_svr* server = (vws_tcp_svr*)arg;
@@ -1228,8 +1246,9 @@ void worker_thread(void* arg)
         // If there's no request (null request), check the server's state
         if (request == NULL)
         {
-            // If server is in halting state, return
-            if (server->state == VS_HALTING)
+            // If server is in halting state, return. Also when a stop has
+            // been called and the state no longer says so (svr_stop_called).
+            if (server->state == VS_HALTING || svr_stop_called(server))
             {
                 if (vws.tracelevel >= VT_THREAD)
                 {
@@ -1438,7 +1457,10 @@ void uv_thread(uv_async_t* handle)
         vws.trace(VL_INFO, "uv_thread()");
     }
 
-    if (server->state == VS_HALTING)
+    // A stop is finished here whatever the server state reads by now (see
+    // svr_stop_called). After svr_shutdown() the queue is no longer halting,
+    // so a stop is finished once.
+    if (server->state == VS_HALTING || svr_stop_called(server))
     {
         if (vws.tracelevel >= VT_THREAD)
         {
@@ -2146,7 +2168,7 @@ void vws_tcp_svr_wakeup(vws_tcp_svr* s)
 // say it, since a stop that has given up waiting puts VS_HALTED back.
 static bool svr_leave_start(vws_tcp_svr* server, uint8_t to)
 {
-    if (server->requests.state == VS_HALTING)
+    if (svr_stop_called(server))
     {
         // A stop was called. If it is still waiting the state is VS_HALTING
         // already and this exchange does nothing. If it has given up the
@@ -2890,7 +2912,7 @@ static int svr_probe_connect( vws_tcp_svr* server,
     while (true)
     {
         // Only a stop ends the wait early (the test the worker loop makes).
-        if (server->state == VS_HALTING)
+        if (server->state == VS_HALTING || svr_stop_called(server))
         {
             return -1;
         }
@@ -3740,7 +3762,9 @@ static void svr_cnx_reply_and_close(vws_svr_cnx* cnx, vws_svr_data* reply)
 
 void svr_shutdown(vws_tcp_svr* server)
 {
-    if (server->state == VS_HALTED)
+    // Nothing to do on a halted server, unless a stop is still to be
+    // finished on it: its state can read VS_HALTED then (svr_stop_called).
+    if (server->state == VS_HALTED && svr_stop_called(server) == false)
     {
         return;
     }
