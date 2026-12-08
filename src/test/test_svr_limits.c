@@ -16,9 +16,9 @@
 // helpers only commit B has (T11, C5) are left out there ("not built on A").
 //
 // Form: real servers on loopback ports, raw TCP clients (vws_cnx only where an
-// upgrade is needed). Self-bounded: alarm(240) -> _Exit(99); no detached
-// thread; every wait is a poll() or a bounded sleep loop; every server is
-// stopped and its thread joined.
+// upgrade is needed). Self-bounded: alarm(240, or VWS_TEST_WATCHDOG_S) ->
+// _Exit(99); no detached thread; every wait is a poll() or a bounded sleep
+// loop; every server is stopped and its thread joined.
 //
 // Websocket cells (F*, U*): the write charge (many small writes from a
 // client that does not read close the connection before the write queue cap
@@ -75,11 +75,36 @@
 // Watchdog, time
 //------------------------------------------------------------------------------
 
+// Watchdog length in seconds: 240, unless VWS_TEST_WATCHDOG_S holds a whole
+// number from 1 to 900. Only the valgrind runner sets it (the program runs
+// many times slower there); unset, empty or anything else = 240. The message
+// is made before alarm() is armed, so the handler only calls write().
+static char wd_msg[96];
+static size_t wd_len;
+
+static unsigned watchdog_seconds(void)
+{
+    unsigned s = 240;
+    const char* e = getenv("VWS_TEST_WATCHDOG_S");
+    if (e != NULL && *e != '\0')
+    {
+        char* end = NULL;
+        unsigned long v = strtoul(e, &end, 10);
+        if (*end == '\0' && v >= 1 && v <= 900)
+        {
+            s = (unsigned)v;
+        }
+    }
+    int n = snprintf(wd_msg, sizeof(wd_msg),
+                     "test_svr_limits: WATCHDOG %u s -> _Exit(99)\n", s);
+    wd_len = (n > 0 && (size_t)n < sizeof(wd_msg)) ? (size_t)n : 0;
+    return s;
+}
+
 static void on_alarm(int sig)
 {
     (void)sig;
-    static const char m[] = "test_svr_limits: WATCHDOG 240 s -> _Exit(99)\n";
-    ssize_t w = write(2, m, sizeof(m) - 1);
+    ssize_t w = write(2, wd_msg, wd_len);
     (void)w;
     _Exit(99);
 }
@@ -2644,7 +2669,7 @@ CTEST(limits, U10_limit_above_builtin_cap)
 int main(int argc, const char* argv[])
 {
     signal(SIGALRM, on_alarm);
-    alarm(240);
+    alarm(watchdog_seconds());
     signal(SIGPIPE, SIG_IGN);
     return ctest_main(argc, argv);
 }

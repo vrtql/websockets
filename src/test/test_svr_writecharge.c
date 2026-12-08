@@ -22,20 +22,33 @@
 //        the server's own on_data_out, cap 1 (floored to 64 MiB): writes the
 //        kernel took at once are not charged, so the connection is not shed;
 //        all 600000 bytes arrive, PING/PONG still works, writes_pending is 0.
+//   F8   a peer whose reader waits until the job is over: one loop pass fills
+//        the kernel buffers with 64 KiB frames (the stall), then hands over
+//        150000 two-byte writes: none is charged, the link is not shed, every
+//        byte arrives once the peer reads.
+//   F9   the same stall, then an empty pass, then the 150000 writes in a third
+//        pass, the peer never reading: the peer has had its turn, the writes
+//        are charged and the link is shed (EOF).
+//   F10  F8's pass, then 150000 more writes in the very next pass (one turn
+//        exactly), the peer reading: none is charged, nothing is shed.
+//
+// F8-F10 stall: cap 1 (floored to 64 MiB), receive buffer 4096; unmasked
+// BINARY frames of 65536 bytes until the stream's write queue is not empty,
+// bound 512 frames.
 //
 // F4b/F4c pile-up: receive buffer 4096 set before connect, PINGs in blocks of
 // 1000, stop at the first writes_pending > 0, bound 60000 PINGs.
 //
-// Suites: wc_count (F4a), wc_close (F4b, F4c, F4d) and wc_burst (F7), so the
-// close legs can run alone under valgrind: test_svr_writecharge wc_close.
+// Suites: wc_count (F4a), wc_close (F4b, F4c, F4d) and wc_burst (F7-F10), so
+// the close legs can run alone under valgrind: test_svr_writecharge wc_close.
 //
 // Every cell prints one line "CELL <id> PASS|FAIL ...", then ASSERTs.
 //
 // Form: a real vws_svr on a loopback port; raw clients that upgrade by hand.
 // A field of a server connection is read ONLY on the loop thread: the cell
 // puts a job in g_job, wakes the loop, and the server's loop_cb runs it.
-// Self-bounded: alarm(120) -> _Exit(99); every wait has a deadline; every
-// server is stopped and its thread joined.
+// Self-bounded: alarm(120, or VWS_TEST_WATCHDOG_S) -> _Exit(99); every wait
+// has a deadline; every server is stopped and its thread joined.
 //
 // SUBJECT, NOT MODIFIED: server.c is #included (statics), as the other
 // test_svr_* files do.
@@ -67,11 +80,36 @@
 // Watchdog, time, report
 //------------------------------------------------------------------------------
 
+// Watchdog length in seconds: 120, unless VWS_TEST_WATCHDOG_S holds a whole
+// number from 1 to 900. Only the valgrind runner sets it (the program runs
+// many times slower there); unset, empty or anything else = 120. The message
+// is made before alarm() is armed, so the handler only calls write().
+static char wd_msg[96];
+static size_t wd_len;
+
+static unsigned watchdog_seconds(void)
+{
+    unsigned s = 120;
+    const char* e = getenv("VWS_TEST_WATCHDOG_S");
+    if (e != NULL && *e != '\0')
+    {
+        char* end = NULL;
+        unsigned long v = strtoul(e, &end, 10);
+        if (*end == '\0' && v >= 1 && v <= 900)
+        {
+            s = (unsigned)v;
+        }
+    }
+    int n = snprintf(wd_msg, sizeof(wd_msg),
+                     "test_svr_writecharge: WATCHDOG %u s -> _Exit(99)\n", s);
+    wd_len = (n > 0 && (size_t)n < sizeof(wd_msg)) ? (size_t)n : 0;
+    return s;
+}
+
 static void on_alarm(int sig)
 {
     (void)sig;
-    static const char m[] = "test_svr_writecharge: WATCHDOG 120 s -> _Exit(99)\n";
-    ssize_t w = write(2, m, sizeof(m) - 1);
+    ssize_t w = write(2, wd_msg, wd_len);
     (void)w;
     _Exit(99);
 }
@@ -149,11 +187,24 @@ static void*       g_job_arg;
 static atomic_bool g_job_ready;
 static atomic_bool g_job_done;
 
+// A second stage of a job (F10): a job that sets g_stage2_ready has
+// g_stage2_fn run in the next call of wc_loop_cb, never in the same one (the
+// flag is tested first); g_stage2_done is set when it has run.
+static loop_job_fn g_stage2_fn;
+static void*       g_stage2_arg;
+static atomic_bool g_stage2_ready;
+static atomic_bool g_stage2_done;
+
 static void wc_loop_cb(void* data)
 {
     vws_tcp_svr* s = (vws_tcp_svr*)data;
 
-    if (atomic_exchange(&g_job_ready, false) == true)
+    if (atomic_exchange(&g_stage2_ready, false) == true)
+    {
+        g_stage2_fn(s, g_stage2_arg);
+        atomic_store(&g_stage2_done, true);
+    }
+    else if (atomic_exchange(&g_job_ready, false) == true)
     {
         g_job_fn(s, g_job_arg);
         atomic_store(&g_job_done, true);
@@ -987,10 +1038,671 @@ CTEST(wc_burst, F7_reading_peer_long_pass_not_shed)
     ASSERT_TRUE(in_time);
 }
 
+//------------------------------------------------------------------------------
+// F8-F10: a stall inside one pass, then a run of two-byte writes
+//------------------------------------------------------------------------------
+
+#define STALL_PAYLOAD 65536
+#define STALL_WIRE    (10 + STALL_PAYLOAD)
+#define STALL_BOUND   512
+#define RUN_WRITES    150000
+
+// WC_BASE, set by hand only: builds this file against a library that has no
+// vws_tcp_svr.loop_epoch. F10 is then left out, and F9 runs without its
+// epoch reads and their assert. F8 is the same in both builds.
+
+// The stall: unmasked BINARY frames of STALL_PAYLOAD bytes (header 0x82 0x7F
+// and an 8-byte length) through the server's on_data_out until the stream's
+// write queue is not empty. Returns the number of frames written (K), or -1
+// when the queue stayed empty for STALL_BOUND frames or the cid is gone.
+static int stall(vws_tcp_svr* s, vws_cid_t cid)
+{
+    static unsigned char frame[STALL_WIRE];
+
+    frame[0] = 0x82;
+    frame[1] = 0x7F;
+
+    for (int i = 0; i < 8; i++)
+    {
+        frame[2 + i] = (unsigned char)((uint64_t)STALL_PAYLOAD >>
+                                       (8 * (7 - i)));
+    }
+
+    memset(frame + 10, 'b', STALL_PAYLOAD);
+
+    for (int k = 1; k <= STALL_BOUND; k++)
+    {
+        vws_buffer* buf = vws_buffer_new();
+        vws_buffer_append(buf, (ucstr)frame, STALL_WIRE);
+        s->on_data_out(vws_svr_data_new(s, cid, &buf), NULL);
+        vws_buffer_free(buf);
+
+        uintptr_t ptr = address_pool_get(s->cpool, cid.key);
+
+        if (ptr == 0)
+        {
+            return -1;
+        }
+
+        vws_svr_cnx* c = (vws_svr_cnx*)ptr;
+
+        if (uv_stream_get_write_queue_size(c->handle) > 0)
+        {
+            return k;
+        }
+    }
+
+    return -1;
+}
+
+// n writes of a PONG (0x8A 0x00) through on_data_out. After each, if the
+// handle is closing, *shed_at = i and the run stops. The cnx is looked up by
+// cid first: if it is gone or closing, *shed_at = 0. *shed_at = -1 = no shed.
+static void pong_run(vws_tcp_svr* s, vws_cid_t cid, int n, long* shed_at)
+{
+    *shed_at = -1;
+
+    uintptr_t ptr = address_pool_get(s->cpool, cid.key);
+
+    if (ptr == 0)
+    {
+        *shed_at = 0;
+        return;
+    }
+
+    uv_handle_t* h = (uv_handle_t*)((vws_svr_cnx*)ptr)->handle;
+
+    if (uv_is_closing(h))
+    {
+        *shed_at = 0;
+        return;
+    }
+
+    for (int i = 0; i < n; i++)
+    {
+        static const unsigned char pong[2] = { 0x8A, 0x00 };
+        vws_buffer* buf = vws_buffer_new();
+        vws_buffer_append(buf, (ucstr)pong, 2);
+        s->on_data_out(vws_svr_data_new(s, cid, &buf), NULL);
+        vws_buffer_free(buf);
+
+        if (uv_is_closing(h))
+        {
+            *shed_at = i;
+            return;
+        }
+    }
+}
+
+// What a job saw of the connection after its writes (loop thread).
+static void cnx_after(vws_tcp_svr* s, vws_cid_t cid, bool* found,
+                      size_t* pending, size_t* queue)
+{
+    uintptr_t ptr = address_pool_get(s->cpool, cid.key);
+
+    *found   = ptr != 0;
+    *pending = 0;
+    *queue   = 0;
+
+    if (ptr != 0)
+    {
+        vws_svr_cnx* c = (vws_svr_cnx*)ptr;
+        *pending       = c->writes_pending;
+        *queue         = uv_stream_get_write_queue_size(c->handle);
+    }
+}
+
+typedef struct
+{
+    vws_cid_t cid;
+    int       k;           // frames of the stall, -1 = no stall
+    long      shed_at;     // -1 = none
+    uint64_t  epoch;
+    bool      found_after;
+    size_t    pending_after;
+    size_t    queue_after;
+} stall_run;
+
+// F8, and stage 1 of F10: the stall, then RUN_WRITES PONGs, in one pass.
+static void job_stall_run(vws_tcp_svr* s, void* arg)
+{
+    stall_run* j = (stall_run*)arg;
+
+    j->shed_at = -1;
+    j->k       = stall(s, j->cid);
+
+    if (j->k > 0)
+    {
+        pong_run(s, j->cid, RUN_WRITES, &j->shed_at);
+    }
+
+    cnx_after(s, j->cid, &j->found_after, &j->pending_after, &j->queue_after);
+}
+
+// F9, job A: the stall alone.
+static void job_stall(vws_tcp_svr* s, void* arg)
+{
+    stall_run* j = (stall_run*)arg;
+
+#ifndef WC_BASE
+    j->epoch = s->loop_epoch;
+#endif
+    j->k     = stall(s, j->cid);
+}
+
+// F9: one pass that does nothing.
+static void job_empty(vws_tcp_svr* s, void* arg)
+{
+    (void)s;
+    (void)arg;
+}
+
+// F9, job B: RUN_WRITES PONGs. F10 stage 2: the same, with the queue size on
+// entry.
+static void job_run(vws_tcp_svr* s, void* arg)
+{
+    stall_run* j = (stall_run*)arg;
+
+#ifndef WC_BASE
+    j->epoch = s->loop_epoch;
+#endif
+
+    bool   found;
+    size_t pending;
+    cnx_after(s, j->cid, &found, &pending, &j->queue_after);
+
+    pong_run(s, j->cid, RUN_WRITES, &j->shed_at);
+}
+
+// A reader thread as f7_read_thread, with a gate: it waits for the gate
+// before its first recv, then reads until target bytes, EOF or the deadline.
+typedef struct
+{
+    int           fd;
+    uint64_t      deadline;
+    atomic_size_t target;
+    atomic_bool   gate;
+    atomic_size_t bytes;
+    atomic_bool   eof;
+    uint64_t      open_ms;   // when the gate was seen open
+    uint64_t      end_ms;    // when target or EOF was reached (0 = neither)
+} gated_reader;
+
+static void* gated_read_thread(void* arg)
+{
+    gated_reader*  r   = (gated_reader*)arg;
+    unsigned char* buf = (unsigned char*)malloc(1024 * 1024);
+
+    while (atomic_load(&r->gate) == false)
+    {
+        if (now_ms() >= r->deadline)
+        {
+            free(buf);
+            return NULL;
+        }
+
+        vws_msleep(1);
+    }
+
+    r->open_ms = now_ms();
+
+    while (atomic_load(&r->bytes) < atomic_load(&r->target))
+    {
+        uint64_t now = now_ms();
+
+        if (now >= r->deadline)
+        {
+            break;
+        }
+
+        // Short slices: the cell may set the target while this waits.
+        uint64_t      left = r->deadline - now;
+        struct pollfd p    = { r->fd, POLLIN, 0 };
+
+        if (poll(&p, 1, left < 50 ? (int)left : 50) <= 0)
+        {
+            continue;
+        }
+
+        ssize_t got = recv(r->fd, buf, 1024 * 1024, 0);
+
+        if (got == 0 || (got < 0 && errno == ECONNRESET))
+        {
+            atomic_store(&r->eof, true);
+            r->end_ms = now_ms();
+            break;
+        }
+
+        if (got > 0)
+        {
+            atomic_fetch_add(&r->bytes, (size_t)got);
+        }
+    }
+
+    if (r->end_ms == 0 && atomic_load(&r->bytes) >= atomic_load(&r->target))
+    {
+        r->end_ms = now_ms();
+    }
+
+    free(buf);
+    return NULL;
+}
+
+static void reader_init(gated_reader* r, int fd, uint64_t deadline,
+                        size_t target, bool open)
+{
+    memset(r, 0, sizeof(*r));
+    r->fd       = fd;
+    r->deadline = deadline;
+    atomic_init(&r->target, target);
+    atomic_init(&r->gate, open);
+    atomic_init(&r->bytes, 0);
+    atomic_init(&r->eof, false);
+}
+
+// Start a cap-1 server and a client with a 4096-byte receive buffer; *cid is
+// its connection. False if any of it failed.
+static bool stall_setup(tsrv* t, int* fd, vws_cid_t* cid)
+{
+    g_cap = 1;
+    bool started = srv_start(t);
+    g_cap = 0;
+
+    *fd = -1;
+
+    if (started == false)
+    {
+        return false;
+    }
+
+    *fd = ws_raw_open_rcvbuf(t->port, 4096);
+
+    if (*fd < 0)
+    {
+        return false;
+    }
+
+    // The upgrade reply is read; the connection is in the table once the
+    // loop has seen it.
+    cnx_view v;
+    memset(&v, 0, sizeof(v));
+
+    for (int i = 0; i < 100; i++)
+    {
+        if (on_loop(t, job_view, &v) && v.found)
+        {
+            *cid = v.cid;
+            return true;
+        }
+
+        vws_msleep(10);
+    }
+
+    return false;
+}
+
+// F8: the burst in the stalling pass is kept. One job: the stall, then
+// RUN_WRITES PONGs. The reader waits until the job has returned. Asserts:
+// (1) no shed (RUN_WRITES of RUN_WRITES); (2) the client gets K * STALL_WIRE
+// + 2 * RUN_WRITES bytes, no EOF, within 15 s of the gate; (3) one masked PING
+// gets its PONG; (4) connections 1; (5) writes_pending 0 after the drain;
+// (6) right after the run, in the job, writes_pending 0.
+// RED before the fix: shed near 130400; (1), (2), (6) fail.
+CTEST(wc_burst, F8_burst_in_stalling_pass_kept)
+{
+    uint64_t cell_end = now_ms() + 30000;
+
+    tsrv      t;
+    int       fd  = -1;
+    vws_cid_t cid;
+    memset(&cid, 0, sizeof(cid));
+    bool      set = stall_setup(&t, &fd, &cid);
+
+    gated_reader rd;
+    reader_init(&rd, fd, now_ms() + 25000, 0, false);
+
+    pthread_t th;
+    bool thr = set && pthread_create(&th, NULL, gated_read_thread, &rd) == 0;
+
+    stall_run j;
+    memset(&j, 0, sizeof(j));
+    j.cid     = cid;
+    j.k       = -1;
+    j.shed_at = -1;
+
+    bool ran = thr && on_loop(&t, job_stall_run, &j);
+
+    // The target is known once the job has run (K frames).
+    size_t want = j.k > 0 ? (size_t)j.k * STALL_WIRE + 2 * RUN_WRITES : 0;
+    atomic_store(&rd.target, want);
+    atomic_store(&rd.gate, true);
+
+    if (thr)
+    {
+        pthread_join(th, NULL);
+    }
+
+    size_t got = atomic_load(&rd.bytes);
+    bool   eof = atomic_load(&rd.eof);
+    bool   stl = ran && j.k > 0;
+
+    if (ran && j.k < 0)
+    {
+        fprintf(stderr, "F8: no stall in %d frames\n", STALL_BOUND);
+    }
+
+    // (1)
+    bool a1 = stl && j.shed_at < 0;
+
+    // (2)
+    bool a2 = stl && got == want && eof == false && rd.end_ms != 0 &&
+              rd.end_ms - rd.open_ms <= 15000;
+
+    // (3)
+    wrd r;
+    memset(&r, 0, sizeof(r));
+    bool a3 = a2 && ws_send_frame(fd, true, 0x9, 0) &&
+              ws_read(fd, &r, now_ms() + 5000, 1, 0);
+
+    // (4)
+    uint32_t nc = set ? conns(&t) : 0;
+    bool     a4 = nc == 1;
+
+    // (5)
+    cnx_view v2;
+    memset(&v2, 0, sizeof(v2));
+    bool a5 = a4 && wait_pending(&t, true, 5000, &v2) &&
+              v2.writes_pending == 0;
+
+    // (6)
+    bool a6 = stl && j.found_after && j.pending_after == 0;
+
+    bool in_time = now_ms() <= cell_end;
+    bool pass    = a1 && a2 && a3 && a4 && a5 && a6 && in_time;
+
+    cell("F8", pass, "K=%d shed_at=%ld runs=%d bytes=%zu/%zu eof=%d "
+         "ping_pong=%d conns=%u drain_pending=%zu after_run: live=%d "
+         "pending=%zu queue=%zu in_30s=%d", j.k, j.shed_at, RUN_WRITES,
+         got, want, eof, a3, nc, v2.writes_pending, j.found_after,
+         j.pending_after, j.queue_after, in_time);
+
+    if (fd >= 0)
+    {
+        close(fd);
+    }
+
+    if (t.tcp != NULL)
+    {
+        srv_stop(&t);
+    }
+
+    ASSERT_TRUE(set);
+    ASSERT_TRUE(a1);
+    ASSERT_TRUE(a2);
+    ASSERT_TRUE(a3);
+    ASSERT_TRUE(a4);
+    ASSERT_TRUE(a5);
+    ASSERT_TRUE(a6);
+    ASSERT_TRUE(in_time);
+}
+
+// F9: a peer that has had its turn is still shed. The reader stays gated to
+// the end. Job A: the stall (epoch eA). One empty job. Job B (epoch eB):
+// RUN_WRITES PONGs. Asserts: eB - eA >= 2; a shed (expected near 130400);
+// the client reads EOF within 5 s of the gate; connections 0.
+CTEST(wc_burst, F9_peer_that_had_its_turn_shed)
+{
+    uint64_t cell_end = now_ms() + 30000;
+
+    tsrv      t;
+    int       fd  = -1;
+    vws_cid_t cid;
+    memset(&cid, 0, sizeof(cid));
+    bool      set = stall_setup(&t, &fd, &cid);
+
+    stall_run a;
+    memset(&a, 0, sizeof(a));
+    a.cid = cid;
+    a.k   = -1;
+
+    stall_run b;
+    memset(&b, 0, sizeof(b));
+    b.cid     = cid;
+    b.shed_at = -1;
+
+    bool ranA = set && on_loop(&t, job_stall, &a);
+    bool stl  = ranA && a.k > 0;
+
+    if (ranA && a.k < 0)
+    {
+        fprintf(stderr, "F9: no stall in %d frames\n", STALL_BOUND);
+    }
+
+    bool ranE = stl && on_loop(&t, job_empty, NULL);
+    bool ranB = ranE && on_loop(&t, job_run, &b);
+
+#ifdef WC_BASE
+    bool a1 = true;   // no loop_epoch in this build
+#else
+    long dE = (long)(b.epoch - a.epoch);
+    bool a1 = ranB && dE >= 2;
+
+    if (ranB && dE == 1)
+    {
+        fprintf(stderr, "F9: eB - eA came out 1\n");
+    }
+#endif
+
+    bool a2 = ranB && b.shed_at > 0;
+
+    // The gate opens now: the reader runs to EOF (target never reached).
+    gated_reader rd;
+    reader_init(&rd, fd, now_ms() + 5000, (size_t)-1, true);
+    pthread_t th;
+    bool thr = set && pthread_create(&th, NULL, gated_read_thread, &rd) == 0;
+
+    if (thr)
+    {
+        pthread_join(th, NULL);
+    }
+
+    bool eof = atomic_load(&rd.eof);
+    bool a3  = eof && rd.end_ms - rd.open_ms <= 5000;
+
+    bool a4 = set && wait_conns(&t, 0, 5000);
+
+    bool in_time = now_ms() <= cell_end;
+    bool pass    = a1 && a2 && a3 && a4 && in_time;
+
+#ifdef WC_BASE
+    cell("F9", pass, "K=%d epoch n/a shed_at=%ld eof=%d "
+         "bytes=%zu conns_0=%d in_30s=%d", a.k, b.shed_at, eof,
+         atomic_load(&rd.bytes), a4, in_time);
+#else
+    cell("F9", pass, "K=%d eA=%llu eB=%llu dE=%ld (expect 2) shed_at=%ld "
+         "eof=%d bytes=%zu conns_0=%d in_30s=%d", a.k,
+         (unsigned long long)a.epoch, (unsigned long long)b.epoch, dE,
+         b.shed_at, eof, atomic_load(&rd.bytes), a4, in_time);
+#endif
+
+    if (fd >= 0)
+    {
+        close(fd);
+    }
+
+    if (t.tcp != NULL)
+    {
+        srv_stop(&t);
+    }
+
+    ASSERT_TRUE(set);
+    ASSERT_TRUE(a1);
+    ASSERT_TRUE(a2);
+    ASSERT_TRUE(a3);
+    ASSERT_TRUE(a4);
+    ASSERT_TRUE(in_time);
+}
+
+#ifndef WC_BASE
+// F10 stage 1 = F8's job; at its end the epoch and queue size are noted, and
+// stage 2 is set for the next call of wc_loop_cb (a new uv_thread call in the
+// next iteration: wc_loop_cb runs after the drain of its own call).
+typedef struct
+{
+    stall_run s1;
+    stall_run s2;
+    uint64_t  e1;
+    size_t    q1;
+} f10_job;
+
+static void job_f10_stage2(vws_tcp_svr* s, void* arg)
+{
+    f10_job* f = (f10_job*)arg;
+    job_run(s, &f->s2);
+}
+
+static void job_f10_stage1(vws_tcp_svr* s, void* arg)
+{
+    f10_job* f = (f10_job*)arg;
+
+    job_stall_run(s, &f->s1);
+
+    f->e1 = s->loop_epoch;
+    f->q1 = f->s1.queue_after;
+
+    g_stage2_fn  = job_f10_stage2;
+    g_stage2_arg = f;
+    atomic_store(&g_stage2_ready, true);
+    vws_tcp_svr_wakeup(s);
+}
+
+// F10: one turn exactly is not charged. The reader is not gated. Stage 1 =
+// F8's pass (epoch e1, queue q1 at its end); stage 2 in the next pass (epoch
+// e2, queue q2 on entry): RUN_WRITES more PONGs. Asserts: e2 - e1 == 1; no
+// shed in either stage; the client gets K * STALL_WIRE + 4 * RUN_WRITES
+// bytes, no EOF; PING gets PONG; connections 1; writes_pending 0 after the
+// drain. q2 >= q1 is shown, not asserted.
+CTEST(wc_burst, F10_one_turn_exactly_not_charged)
+{
+    uint64_t cell_end = now_ms() + 30000;
+
+    tsrv      t;
+    int       fd  = -1;
+    vws_cid_t cid;
+    memset(&cid, 0, sizeof(cid));
+    bool      set = stall_setup(&t, &fd, &cid);
+
+    // The target is set once K is known; until then the reader reads on.
+    gated_reader rd;
+    reader_init(&rd, fd, now_ms() + 25000, (size_t)-1, true);
+
+    pthread_t th;
+    bool thr = set && pthread_create(&th, NULL, gated_read_thread, &rd) == 0;
+
+    f10_job f;
+    memset(&f, 0, sizeof(f));
+    f.s1.cid     = cid;
+    f.s1.k       = -1;
+    f.s1.shed_at = -1;
+    f.s2.cid     = cid;
+    f.s2.shed_at = -1;
+
+    atomic_store(&g_stage2_done, false);
+
+    bool ran = thr && on_loop(&t, job_f10_stage1, &f);
+
+    // Stage 2 runs in the next call of wc_loop_cb: wait for its own flag.
+    uint64_t s2_end = now_ms() + 5000;
+
+    while (ran && atomic_load(&g_stage2_done) == false)
+    {
+        if (now_ms() >= s2_end)
+        {
+            atomic_store(&g_stage2_ready, false);
+            ran = false;
+            break;
+        }
+
+        vws_tcp_svr_wakeup(t.tcp);
+        vws_msleep(5);
+    }
+
+    bool stl = ran && f.s1.k > 0;
+
+    if (ran && f.s1.k < 0)
+    {
+        fprintf(stderr, "F10: no stall in %d frames\n", STALL_BOUND);
+    }
+
+    size_t want = stl ? (size_t)f.s1.k * STALL_WIRE + 4 * RUN_WRITES : 0;
+    atomic_store(&rd.target, want);
+
+    if (thr)
+    {
+        pthread_join(th, NULL);
+    }
+
+    size_t got = atomic_load(&rd.bytes);
+    bool   eof = atomic_load(&rd.eof);
+    long   dE  = (long)(f.s2.epoch - f.e1);
+
+    if (ran && dE == 0)
+    {
+        fprintf(stderr, "F10: e2 - e1 came out 0\n");
+    }
+
+    bool a1 = ran && dE == 1;
+    bool a2 = stl && f.s1.shed_at < 0 && f.s2.shed_at < 0;
+    bool a3 = stl && got == want && eof == false;
+
+    wrd r;
+    memset(&r, 0, sizeof(r));
+    bool a4 = a3 && ws_send_frame(fd, true, 0x9, 0) &&
+              ws_read(fd, &r, now_ms() + 5000, 1, 0);
+
+    uint32_t nc = set ? conns(&t) : 0;
+    bool     a5 = nc == 1;
+
+    cnx_view v2;
+    memset(&v2, 0, sizeof(v2));
+    bool a6 = a5 && wait_pending(&t, true, 5000, &v2) &&
+              v2.writes_pending == 0;
+
+    bool in_time = now_ms() <= cell_end;
+    bool pass    = a1 && a2 && a3 && a4 && a5 && a6 && in_time;
+
+    cell("F10", pass, "K=%d e1=%llu e2=%llu dE=%ld shed1=%ld shed2=%ld "
+         "bytes=%zu/%zu eof=%d ping_pong=%d conns=%u drain_pending=%zu "
+         "q1=%zu q2=%zu in_30s=%d", f.s1.k, (unsigned long long)f.e1,
+         (unsigned long long)f.s2.epoch, dE, f.s1.shed_at, f.s2.shed_at,
+         got, want, eof, a4, nc, v2.writes_pending, f.q1,
+         f.s2.queue_after, in_time);
+
+    if (fd >= 0)
+    {
+        close(fd);
+    }
+
+    if (t.tcp != NULL)
+    {
+        srv_stop(&t);
+    }
+
+    ASSERT_TRUE(set);
+    ASSERT_TRUE(a1);
+    ASSERT_TRUE(a2);
+    ASSERT_TRUE(a3);
+    ASSERT_TRUE(a4);
+    ASSERT_TRUE(a5);
+    ASSERT_TRUE(a6);
+    ASSERT_TRUE(in_time);
+}
+#endif
+
 int main(int argc, const char* argv[])
 {
     signal(SIGALRM, on_alarm);
-    alarm(120);
+    alarm(watchdog_seconds());
     signal(SIGPIPE, SIG_IGN);
     return ctest_main(argc, argv);
 }
