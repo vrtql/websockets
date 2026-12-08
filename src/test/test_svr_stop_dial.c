@@ -36,7 +36,12 @@
 // It leaves out the assignment of the field and the two bounds of
 // dial.default_limit written with the macro.
 //
-// Loopback only (127.0.0.1:8291 to 8294, 8296 to 8298, 8300, 8302, 8303).
+// The suite dial also times how soon a peer is dialled again:
+// silent_peer_is_paced (a silent peer, limit 300 ms: dial starts at least
+// 550 ms apart) and refusing_peer_is_found (a listener opened on a refusing
+// peer's port gets its first connection within 750 ms).
+//
+// Loopback only (127.0.0.1:8291 to 8294, 8296 to 8298, 8300, 8302 to 8307).
 
 #include "server.h"
 #include "socket.h"
@@ -707,6 +712,165 @@ CTEST(dial, default_limit)
     CHECK(atomic_load(&g_connected) == 0);
 
     dial_end(server, &tid, lfd, fds, nfds);
+
+    alarm(0);
+}
+
+// The peer does not answer and peer_connect_timeout_ms is 300. Over 4000 ms
+// the starts of a dial (changes INTO PENDING) are timed: at least 3 starts,
+// no two less than 550 ms apart, at most 7 starts, and the peer's connect
+// function was not called.
+CTEST(dial, silent_peer_is_paced)
+{
+    if (cell_selected("silent_peer_is_paced") == false)
+    {
+        return;
+    }
+
+    cell_begin("dial.silent_peer_is_paced");
+
+    int fds[64];
+    int nfds = 0;
+    int lfd  = fill_accept_queue(8305, fds, &nfds);
+
+    uv_thread_t tid;
+    vws_svr*    server = start_server_ex(8304, 8305, &tid, 300, false);
+    vws_peer*   peer   = atomic_load(&g_peer);
+
+    wait_dial(peer, false, 0);
+
+    // A read every 1 ms; the first start (at t0) counts
+    uint64_t starts[64];
+    int      n    = 0;
+    uint64_t t0   = vws_now_ms();
+    int      prev = (int)VWS_PEER_PENDING;
+
+    starts[n++] = t0;
+
+    while (vws_now_ms() - t0 < 4000)
+    {
+        int st = (int)peer->state;
+
+        if (st == (int)VWS_PEER_PENDING && prev != (int)VWS_PEER_PENDING &&
+            n < 64)
+        {
+            starts[n++] = vws_now_ms();
+        }
+
+        prev = st;
+        vws_msleep(1);
+    }
+
+    uint64_t min_gap = UINT64_MAX;
+
+    printf("CELL %s: starts %d gaps", g_cell, n);
+
+    for (int i = 1; i < n; i++)
+    {
+        uint64_t g = starts[i] - starts[i - 1];
+
+        if (g < min_gap)
+        {
+            min_gap = g;
+        }
+
+        printf(" %llu", (unsigned long long)g);
+    }
+
+    printf(" connect fn ran %d\n", atomic_load(&g_connected));
+    fflush(stdout);
+
+    dial_end(server, &tid, lfd, fds, nfds);
+
+    CHECK(n >= 3);
+    CHECK(min_gap >= 550);
+    CHECK(n <= 7);
+    CHECK(atomic_load(&g_connected) == 0);
+
+    alarm(0);
+}
+
+// The control: the peer's port has no listener, so every probe is refused.
+// Ten times a listener is opened on it and the time to its first connection
+// is taken: every one within 750 ms.
+CTEST(dial, refusing_peer_is_found)
+{
+    if (cell_selected("refusing_peer_is_found") == false)
+    {
+        return;
+    }
+
+    cell_begin("dial.refusing_peer_is_found");
+
+    uv_thread_t tid;
+    vws_svr*    server = start_server_ex(8306, 8307, &tid, 0, false);
+
+    long long delays[10];
+    long long largest = -1;
+    bool      all     = true;
+
+    for (int i = 0; i < 10; i++)
+    {
+        // The rounds fall on different parts of the dial cycle
+        vws_msleep(150 + 70 * i);
+
+        int      lfd  = listen_on(8307, 16);
+        uint64_t t_up = vws_now_ms();
+
+        delays[i] = -1;
+
+        while (vws_now_ms() - t_up < 3000)
+        {
+            struct pollfd p;
+            p.fd      = lfd;
+            p.events  = POLLIN;
+            p.revents = 0;
+
+            if (poll(&p, 1, 1) > 0 && (p.revents & POLLIN))
+            {
+                int afd = accept(lfd, NULL, NULL);
+
+                if (afd >= 0)
+                {
+                    delays[i] = (long long)(vws_now_ms() - t_up);
+                    close(afd);
+                    break;
+                }
+            }
+        }
+
+        close(lfd);
+
+        if (delays[i] < 0)
+        {
+            all = false;
+        }
+
+        if (delays[i] > largest)
+        {
+            largest = delays[i];
+        }
+    }
+
+    printf("CELL %s: delays", g_cell);
+
+    for (int i = 0; i < 10; i++)
+    {
+        printf(" %lld", delays[i]);
+    }
+
+    printf(" largest %lld\n", largest);
+    fflush(stdout);
+
+    dial_end(server, &tid, -1, NULL, 0);
+
+    CHECK(all == true);
+
+    for (int i = 0; i < 10; i++)
+    {
+        // 600 ms by design, plus 150 ms of margin for the host.
+        CHECK(delays[i] <= 750);
+    }
 
     alarm(0);
 }
