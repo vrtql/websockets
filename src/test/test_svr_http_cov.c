@@ -30,8 +30,11 @@
 #include "ctest.h"
 #include "common.h"
 
+#include <errno.h>
+#include <poll.h>
 #include <unistd.h>
 #include <signal.h>
+#include <sys/socket.h>
 #include <stdatomic.h>
 #include <string.h>
 
@@ -188,6 +191,116 @@ static void send_str(vws_socket* s, cstr data)
     vws_socket_write(s, (ucstr)data, strlen(data));
 }
 
+// The refuse cells (cap_414, cap_431, S1, S1b and cap_414_late_tail) read
+// and write the descriptor raw after the connect, not through
+// vws_socket_read / vws_socket_write: see vsa tickets 5ebaca0bb1 and
+// 304d231d2a. The other cells use the helpers above.
+
+// Send all of data on the non-blocking descriptor: on EAGAIN wait for
+// POLLOUT. Stops on a hard error (the peer has closed: not a failure of the
+// cell), or when no byte could be sent for 5 s.
+static void raw_send(vws_socket* s, const void* data, size_t len)
+{
+    const char* p    = (const char*)data;
+    size_t      sent = 0;
+    int         idle = 0;
+
+    while (sent < len && idle < 100)
+    {
+        ssize_t n = send(s->sockfd, p + sent, len - sent, MSG_NOSIGNAL);
+
+        if (n > 0)
+        {
+            sent += (size_t)n;
+            idle  = 0;
+            continue;
+        }
+
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK ||
+                      errno == EINTR))
+        {
+            struct pollfd pf;
+            pf.fd      = s->sockfd;
+            pf.events  = POLLOUT;
+            pf.revents = 0;
+
+            if (poll(&pf, 1, 50) <= 0)
+            {
+                idle++;
+            }
+
+            continue;
+        }
+
+        break;
+    }
+}
+
+static void raw_send_str(vws_socket* s, cstr data)
+{
+    raw_send(s, data, strlen(data));
+}
+
+// Poll for POLLIN in 50 ms steps, up to 2 s; whenever poll reports anything,
+// recv everything there is into s->buffer, whatever revents says, until recv
+// gives 0 (end of stream) or an error. got: needle (if not NULL) is in the
+// bytes. closed: recv gave 0 or a reset error.
+static void raw_read_close(vws_socket* s, cstr needle, bool* got,
+                           bool* closed)
+{
+    char buf[4096];
+    bool done = false;
+
+    *closed = false;
+
+    for (int i = 0; i < 40 && done == false; i++)
+    {
+        struct pollfd pf;
+        pf.fd      = s->sockfd;
+        pf.events  = POLLIN;
+        pf.revents = 0;
+
+        if (poll(&pf, 1, 50) <= 0)
+        {
+            continue;
+        }
+
+        for (;;)
+        {
+            ssize_t n = recv(s->sockfd, buf, sizeof(buf), MSG_DONTWAIT);
+
+            if (n > 0)
+            {
+                vws_buffer_append(s->buffer, (ucstr)buf, (size_t)n);
+                continue;
+            }
+
+            if (n == 0)
+            {
+                *closed = true;
+                done    = true;
+            }
+            else if (errno == ECONNRESET || errno == EPIPE)
+            {
+                *closed = true;
+                done    = true;
+            }
+            else if (errno != EAGAIN && errno != EWOULDBLOCK &&
+                     errno != EINTR)
+            {
+                done = true;
+            }
+
+            break;
+        }
+    }
+
+    if (got != NULL)
+    {
+        *got = (needle != NULL) && buf_contains(s->buffer, needle);
+    }
+}
+
 // The shared live server, started once (ctest cells run in-order in one
 // process; the server outlives all cells and stops in the last one).
 static vws_svr*   g_server = NULL;
@@ -228,12 +341,44 @@ CTEST(svr_http_cov, cap_414_uri_too_long)
     url[pad] = '\0';
 
     vws_socket* s = cnx_open();
-    send_str(s, "GET /");
-    vws_socket_write(s, (ucstr)url, pad);
-    send_str(s, " HTTP/1.1\r\nHost: x\r\n\r\n");
+    raw_send_str(s, "GET /");
+    raw_send(s, url, pad);
+    raw_send_str(s, " HTTP/1.1\r\nHost: x\r\n\r\n");
 
-    ASSERT_TRUE(read_until(s, "414 URI Too Long"));
-    ASSERT_TRUE(wait_for_close(s));
+    bool got414 = false;
+    bool closed = false;
+    raw_read_close(s, "414 URI Too Long", &got414, &closed);
+
+    ASSERT_TRUE(got414);
+    ASSERT_TRUE(closed);
+
+    vws.free(url);
+    vws_socket_free(s);
+}
+
+// --- the same, the tail written 200 ms after the URL ----------------------
+
+CTEST(svr_http_cov, cap_414_late_tail)
+{
+    ensure_server();
+
+    size_t pad = 132 * 1024;
+    char*  url = (char*)vws.malloc(pad + 1);
+    memset(url, 'a', pad);
+    url[pad] = '\0';
+
+    vws_socket* s = cnx_open();
+    raw_send_str(s, "GET /");
+    raw_send(s, url, pad);
+    vws_msleep(200);
+    raw_send_str(s, " HTTP/1.1\r\nHost: x\r\n\r\n");
+
+    bool got414 = false;
+    bool closed = false;
+    raw_read_close(s, "414 URI Too Long", &got414, &closed);
+
+    ASSERT_TRUE(got414);
+    ASSERT_TRUE(closed);
 
     vws.free(url);
     vws_socket_free(s);
@@ -251,12 +396,16 @@ CTEST(svr_http_cov, cap_431_headers_too_large)
     big[pad] = '\0';
 
     vws_socket* s = cnx_open();
-    send_str(s, "GET /close HTTP/1.1\r\nHost: x\r\nX-Big: ");
-    vws_socket_write(s, (ucstr)big, pad);
-    send_str(s, "\r\n\r\n");
+    raw_send_str(s, "GET /close HTTP/1.1\r\nHost: x\r\nX-Big: ");
+    raw_send(s, big, pad);
+    raw_send_str(s, "\r\n\r\n");
 
-    ASSERT_TRUE(read_until(s, "431 Request Header Fields Too Large"));
-    ASSERT_TRUE(wait_for_close(s));
+    bool got431 = false;
+    bool closed = false;
+    raw_read_close(s, "431 Request Header Fields Too Large", &got431, &closed);
+
+    ASSERT_TRUE(got431);
+    ASSERT_TRUE(closed);
 
     vws.free(big);
     vws_socket_free(s);
@@ -292,13 +441,13 @@ static void send_request_lines(vws_socket* s, int n, int cut)
 
     if (cut < 0)
     {
-        vws_socket_write(s, (ucstr)req, len);
+        raw_send(s, req, len);
         return;
     }
 
-    vws_socket_write(s, (ucstr)req, split);
+    raw_send(s, req, split);
     vws_msleep(50);
-    vws_socket_write(s, (ucstr)req + split, len - split);
+    raw_send(s, req + split, len - split);
 }
 
 CTEST(svr_http_cov, S1_101_lines_431)
@@ -307,13 +456,15 @@ CTEST(svr_http_cov, S1_101_lines_431)
 
     vws_socket* s = cnx_open();
     send_request_lines(s, 101, -1);
-    bool got431 = read_until(s, "431 Request Header Fields Too Large");
-    bool closed = wait_for_close(s);
+    bool got431 = false;
+    bool closed = false;
+    raw_read_close(s, "431 Request Header Fields Too Large", &got431, &closed);
     vws_socket_free(s);
 
     vws_socket* c = cnx_open();
     send_request_lines(c, 100, -1);
-    bool c_closed = wait_for_close(c);
+    bool c_closed = false;
+    raw_read_close(c, NULL, NULL, &c_closed);
     bool c_431    = buf_contains(c->buffer, "431");
     vws_socket_free(c);
 
@@ -338,13 +489,15 @@ CTEST(svr_http_cov, S1b_101_lines_two_writes)
 
     vws_socket* s = cnx_open();
     send_request_lines(s, 101, 50);
-    bool got431 = read_until(s, "431 Request Header Fields Too Large");
-    bool closed = wait_for_close(s);
+    bool got431 = false;
+    bool closed = false;
+    raw_read_close(s, "431 Request Header Fields Too Large", &got431, &closed);
     vws_socket_free(s);
 
     vws_socket* c = cnx_open();
     send_request_lines(c, 100, 50);
-    bool c_closed = wait_for_close(c);
+    bool c_closed = false;
+    raw_read_close(c, NULL, NULL, &c_closed);
     bool c_431    = buf_contains(c->buffer, "431");
     vws_socket_free(c);
 
