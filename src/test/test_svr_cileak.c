@@ -93,6 +93,12 @@ CTEST(svr_cileak, bindfail_ci_block)
     // Bounded worker teardown, then REAL dtor so loop/pool/queues/cpool are
     // reclaimed — leaving only the fail arm's genuine orphans for LSan.
     release_and_join_workers(s);
+
+    // Stands in for vws_tcp_svr_stop: it leaves a server whose loop never
+    // ran VS_HALTED once the workers are released. This cell set VS_HALTING
+    // by hand.
+    s->state = VS_HALTED;
+
     vws_tcp_svr_free(s);
 
     close(hold);

@@ -945,6 +945,13 @@ vws_tcp_svr* vws_tcp_svr_new(int pool_size, int backlog, int queue_size);
 /**
  * @brief Frees the resources allocated to a VRTQL server.
  *
+ * A server whose state is VS_HALTING is not freed. That is the state of a
+ * server that vws_tcp_svr_stop() stopped waiting for: its network thread and
+ * its workers have not finished with it. The call then frees nothing, reports
+ * an error (VE_RT) and returns. Call it again once vws_tcp_svr_state() is
+ * VS_HALTED. A caller that joins the thread running the server before it
+ * frees never meets this.
+ *
  * @param s The server to free.
  */
 void vws_tcp_svr_free(vws_tcp_svr* s);
@@ -1068,6 +1075,19 @@ void vws_tcp_svr_uv_close(vws_tcp_svr* server, uv_handle_t* handle);
 
 /**
  * @brief Stops a VRTQL server.
+ *
+ * Asks the network thread and the workers to finish, and waits up to 15
+ * seconds for the server to reach VS_HALTED. A worker that is still inside
+ * the application's handler finishes it first.
+ *
+ * When the wait ends without VS_HALTED the call reports an error (VE_RT) and
+ * returns with the state VS_HALTING: the network thread and the workers have
+ * not finished with the server. The free functions do not free a server in
+ * that state (see vws_tcp_svr_free()); it reaches VS_HALTED when the last
+ * worker has returned, and can be freed then.
+ *
+ * Called on a server that was never run, it waits the same time, reports the
+ * same error and leaves the state VS_HALTED.
  *
  * @param server The server to stop.
  */
@@ -1271,6 +1291,11 @@ vws_svr* vws_svr_new(int pool_size, int backlog, int queue_size);
 /**
  * @brief Frees the resources allocated to a WebSocket server.
  *
+ * A server whose state is VS_HALTING (vws_tcp_svr_stop() stopped waiting for
+ * it) is not freed: the call frees nothing, reports an error (VE_RT) and
+ * returns. Call it again once vws_tcp_svr_state() is VS_HALTED. See
+ * vws_tcp_svr_free().
+ *
  * @param s The server to free.
  */
 void vws_svr_free(vws_svr* s);
@@ -1360,6 +1385,11 @@ vrtql_msg_svr* vrtql_msg_svr_new(int pool_size, int backlog, int queue_size);
 /**
  * @brief Frees the resources allocated to a VRTQL message server.
  *
+ * A server whose state is VS_HALTING (vws_tcp_svr_stop() stopped waiting for
+ * it) is not freed: the call frees nothing, reports an error (VE_RT) and
+ * returns. Call it again once vws_tcp_svr_state() is VS_HALTED. See
+ * vws_tcp_svr_free().
+ *
  * @param s The server to free.
  */
 void vrtql_msg_svr_free(vrtql_msg_svr* s);
@@ -1388,6 +1418,12 @@ vrtql_msg_svr* vrtql_msg_svr_ctor( vrtql_msg_svr* server,
  * Destructs an initialized message server instance. This takes a vrtql_msg_svr
  * instance and deallocates all of its members -- everything but the top-level
  * struct. This is used by derived structs as well to destruct the base struct.
+ *
+ * A server whose state is VS_HALTING (vws_tcp_svr_stop() stopped waiting for
+ * it) is not destructed: the call frees nothing, reports an error (VE_RT) and
+ * returns. Call it again once vws_tcp_svr_state() is VS_HALTED. The function
+ * returns nothing, so a caller that frees more of its own afterwards reads
+ * vws_tcp_svr_state() first. See vws_tcp_svr_free().
  *
  * @param server The message server instance to be destructed
  *

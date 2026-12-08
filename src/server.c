@@ -2032,9 +2032,36 @@ uint8_t vws_tcp_svr_state(vws_tcp_svr* server)
     return server->state;
 }
 
+// The test every public free function makes first. A server whose state is
+// VS_HALTING is one that vws_tcp_svr_stop() stopped waiting for: its network
+// thread and its workers have not finished with it yet. Such a server is not
+// freed. The call reports an error and returns; the caller may call it again
+// once vws_tcp_svr_state() is VS_HALTED.
+//
+// Returns true when the free is refused (nothing may be freed).
+static bool svr_free_refused(vws_tcp_svr* server, cstr fn)
+{
+    if (server->state != VS_HALTING)
+    {
+        return false;
+    }
+
+    vws.error( VE_RT,
+               "%s: the server is still halting; nothing was freed. "
+               "Call again once the state is VS_HALTED",
+               fn );
+
+    return true;
+}
+
 void vws_tcp_svr_free(vws_tcp_svr* server)
 {
     if (server == NULL)
+    {
+        return;
+    }
+
+    if (svr_free_refused(server, "vws_tcp_svr_free()") == true)
     {
         return;
     }
@@ -2435,8 +2462,13 @@ bool vws_tcp_svr_is_halted(vws_tcp_svr* server)
 
 void vws_tcp_svr_stop(vws_tcp_svr* server)
 {
-    // Failed-start fast path decision: read BEFORE the clobber below.
-    int failed_start = (server->state == VS_FAILED);
+    // The state the server had when stop was called: read BEFORE the clobber
+    // below. It decides the failed-start fast path, and what a stop that gives
+    // up leaves behind (end of this function).
+    uint8_t state_at_entry = server->state;
+
+    // Failed-start fast path decision
+    int failed_start = (state_at_entry == VS_FAILED);
 
     // Set shutdown flags
     server->state           = VS_HALTING;
@@ -2524,6 +2556,20 @@ void vws_tcp_svr_stop(vws_tcp_svr* server)
                    "vws_tcp_svr_stop(): drain did not reach VS_HALTED within "
                    "%d ms; returning best-effort (a handle may not have closed)",
                    drain_budget_ms );
+
+        // A server that was VS_HALTED when stop was called (never run) has no
+        // network thread to bring it to VS_HALTED: put that state back, so
+        // that the server can be freed. This is a compare-and-exchange, not a
+        // store: a server whose network thread was only then starting has
+        // written its own state in the meantime, and that state stays.
+        if (state_at_entry == VS_HALTED)
+        {
+            uint8_t expected = VS_HALTING;
+
+            atomic_compare_exchange_strong( &server->state,
+                                            &expected,
+                                            (uint8_t)VS_HALTED );
+        }
     }
 }
 
@@ -5124,6 +5170,11 @@ void vws_svr_free(vws_svr* server)
         return;
     }
 
+    if (svr_free_refused((vws_tcp_svr*)server, "vws_svr_free()") == true)
+    {
+        return;
+    }
+
     ws_svr_dtor(server);
     vws.free(server);
 }
@@ -5296,6 +5347,12 @@ vrtql_msg_svr_ctor(vrtql_msg_svr* server, int threads, int backlog, int qsize)
 void vrtql_msg_svr_dtor(vrtql_msg_svr* server)
 {
     if (server == NULL)
+    {
+        return;
+    }
+
+    // Covers vrtql_msg_svr_free() too, which only calls this function.
+    if (svr_free_refused((vws_tcp_svr*)server, "vrtql_msg_svr_dtor()") == true)
     {
         return;
     }

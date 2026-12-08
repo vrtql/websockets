@@ -196,6 +196,11 @@ CTEST(adopt, shutdown_drain_closes_fd)
     ASSERT_EQUAL(EBADF, errno);
 
     close(client);
+
+    // Stands in for the run tail: vws_tcp_svr_run stores VS_HALTED after
+    // svr_shutdown once its loop returns. This cell does not run the loop.
+    s->state = VS_HALTED;
+
     vws_tcp_svr_free(s);
 }
 

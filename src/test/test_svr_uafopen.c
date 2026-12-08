@@ -145,6 +145,12 @@ CTEST(svr_uaf, inetd_open_fail_frees_registered_handle)
     //  - FIXED subject: the open-fail arm uv_close'd the handle via
     //    svr_on_close_discard; uv_walk skips the already-closing handle, the
     //    dtor's uv_run flushes the close cb -> clean, no UAF, no leak (GREEN).
+
+    // Stands in for vws_tcp_svr_stop: it leaves a server whose loop never
+    // ran VS_HALTED once the workers are released. This cell set VS_HALTING
+    // by hand.
+    s->state = VS_HALTED;
+
     vws_tcp_svr_free(s);
 }
 

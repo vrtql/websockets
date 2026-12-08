@@ -720,6 +720,25 @@ if(BUILD_SERVER)
   set_tests_properties(test_svr_stop_dial PROPERTIES TIMEOUT 90)
   add_dependencies(test_svr_stop_dial static_test_lib static_lib)
 
+  # The free functions on a server that vws_tcp_svr_stop() stopped
+  # waiting for (state VS_HALTING), and stop on a server that was never
+  # run. Both cells wait out the 15 s stop budget. Loopback only.
+  add_executable(test_svr_free_halting test_svr_free_halting.c)
+  target_include_directories(test_svr_free_halting PRIVATE
+    ${PREFIX}/include)
+  target_link_libraries(test_svr_free_halting PRIVATE
+    static_test_lib static_lib ${OS_LIBS} -lm)
+  add_test(NAME test_svr_free_halting COMMAND test_svr_free_halting)
+  set_tests_properties(test_svr_free_halting PROPERTIES TIMEOUT 120)
+  add_dependencies(test_svr_free_halting static_test_lib static_lib)
+
+  add_custom_target(test_svr_free_halting_leakcheck
+    COMMAND valgrind --leak-check=full --show-reachable=yes
+            --error-exitcode=9
+            --suppressions=${VWS_VALGRIND_SUPPRESS}
+            ./test_svr_free_halting )
+  add_dependencies(test_svr_free_halting_leakcheck test_svr_free_halting)
+
   # borrowed-peer DOUBLE-FREE at the shutdown drain. #includes server.c
   # (statics shadow static_lib's server.o); queues a residual PEER_CONNECT
   # block borrowing the kvs peer and drives svr_shutdown (frees the peer) then

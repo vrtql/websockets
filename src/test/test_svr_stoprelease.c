@@ -175,6 +175,11 @@ static void server_close(vws_svr* s)
 {
     // The stop path under test: drain, then destroy.
     svr_shutdown((vws_tcp_svr*)s);
+
+    // Stands in for the run tail: vws_tcp_svr_run stores VS_HALTED after
+    // svr_shutdown once its loop returns. These cells do not run the loop.
+    s->base.state = VS_HALTED;
+
     vws_svr_free(s);
 }
 

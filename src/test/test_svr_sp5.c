@@ -283,6 +283,12 @@ CTEST(inetd_err, inetd_uv_tcp_init_fail)
     ASSERT_EQUAL(1, s->inetd_mode);          // :1445 ran before the failure
 
     release_and_join_workers(s);             // bound the orphaned worker pool
+
+    // Stands in for vws_tcp_svr_stop: it leaves a server whose loop never
+    // ran VS_HALTED once the workers are released. This cell set VS_HALTING
+    // by hand.
+    s->state = VS_HALTED;
+
     free_unrun_server(s);
     close(client);
     close(sockfd);
