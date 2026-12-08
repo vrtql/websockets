@@ -742,14 +742,17 @@ if(BUILD_SERVER)
   # vws_tcp_svr_stop() called before vws_tcp_svr_run() reaches VS_RUNNING:
   # a stop still waiting, a stop that has given up (waits out the 15 s stop
   # budget), a stop still waiting with a failed bind, and the normal order
-  # as control. Loopback only.
+  # as control. Three give-up cells (give_up_before_loop,
+  # give_up_before_worker_test, give_up_before_shutdown): a waiting stop gives
+  # up while run is held at one point, and the server must still end; each
+  # waits out the 15 s stop budget. Loopback only.
   add_executable(test_svr_stop_before_run test_svr_stop_before_run.c)
   target_include_directories(test_svr_stop_before_run PRIVATE
     ${PREFIX}/include)
   target_link_libraries(test_svr_stop_before_run PRIVATE
     static_test_lib static_lib ${OS_LIBS} -lm)
   add_test(NAME test_svr_stop_before_run COMMAND test_svr_stop_before_run)
-  set_tests_properties(test_svr_stop_before_run PROPERTIES TIMEOUT 120)
+  set_tests_properties(test_svr_stop_before_run PROPERTIES TIMEOUT 180)
   add_dependencies(test_svr_stop_before_run static_test_lib static_lib)
 
   add_custom_target(test_svr_stop_before_run_leakcheck
