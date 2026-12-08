@@ -1248,6 +1248,227 @@ CTEST(limits, T16_cut_reply_unsent)
 }
 
 //------------------------------------------------------------------------------
+// No HTTP handler (process_http NULL, the default): a complete plain request
+// closes the connection, with no reply. Suite nohttp.
+//------------------------------------------------------------------------------
+
+// A complete request with no Upgrade header: 18 bytes.
+#define NOHTTP_REQ "GET / HTTP/1.1\r\n\r\n"
+
+// A complete upgrade request, the text ws_raw_open_rcvbuf sends.
+#define NOHTTP_UPGRADE                                                         \
+    "GET /websocket HTTP/1.1\r\n"                                              \
+    "Host: 127.0.0.1\r\n"                                                      \
+    "Upgrade: websocket\r\n"                                                   \
+    "Connection: Upgrade\r\n"                                                  \
+    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"                          \
+    "Sec-WebSocket-Version: 13\r\n\r\n"
+
+// A ws server with the clock-cell limits and no HTTP handler, started.
+static bool nohttp_srv(tsrv* t)
+{
+    srv_new(t, true, 2, 0);
+    ((vws_svr*)t->tcp)->process_http = NULL;
+    srv_limits(t, HDR_MS, BODY_MS, IDLE_MS, 0);
+    return srv_start(t);
+}
+
+// N1 no handler, repeated: the same request every 600 ms, up to 10 times,
+// until the connection closes. Closed within 500 ms of the first request, no
+// byte sent back, connections back to 0.
+CTEST(nohttp, N1_no_handler_repeat)
+{
+    tsrv t;
+    ASSERT_TRUE(nohttp_srv(&t));
+
+    int fd = cli_connect(t.port);
+    ASSERT_TRUE(fd >= 0);
+
+    uint64_t t1      = now_ms();
+    uint64_t tc      = 0;
+    size_t   bytes   = 0;
+    int      sent    = 0;
+    long     maxlate = 0;
+
+    for (int i = 0; i < 10 && tc == 0; i++)
+    {
+        uint64_t planned = t1 + 600u * (uint64_t)i;
+        sleep_until(planned);
+
+        long late = (long)(now_ms() - planned);
+        if (late > maxlate)
+        {
+            maxlate = late;
+        }
+
+        if (cli_sends(fd, NOHTTP_REQ) == false)
+        {
+            tc = now_ms();
+            break;
+        }
+        sent++;
+
+        uint64_t next = (i < 9) ? planned + 600u : t1 + 6000u;
+        tc            = cli_wait_eof(fd, next, &bytes);
+    }
+
+    if (tc == 0)
+    {
+        sleep_until(t1 + 6000);
+    }
+
+    bool conns0 = wait_conns(&t, 0, 1000);
+    bool pass   = tc != 0 && tc <= t1 + 500 && bytes == 0 && conns0;
+
+    cell("N1", pass, "sent=%d closed_ms=%ld (limit 500) bytes=%zu conns_0=%d "
+         "max_late_ms=%ld", sent, el(tc, t1), bytes, conns0, maxlate);
+
+    close(fd);
+    srv_stop(&t);
+    ASSERT_TRUE(pass);
+}
+
+// N2 no handler, once: closed within 500 ms, no byte sent back.
+CTEST(nohttp, N2_no_handler_once)
+{
+    tsrv t;
+    ASSERT_TRUE(nohttp_srv(&t));
+
+    int fd = cli_connect(t.port);
+    ASSERT_TRUE(fd >= 0);
+
+    uint64_t t1 = now_ms();
+    cli_sends(fd, NOHTTP_REQ);
+
+    size_t   bytes = 0;
+    uint64_t tc    = cli_wait_eof(fd, t1 + 500, &bytes);
+    bool     pass  = tc != 0 && bytes == 0;
+
+    cell("N2", pass, "eof_ms=%ld (limit 500) bytes=%zu", el(tc, t1), bytes);
+
+    close(fd);
+    srv_stop(&t);
+    ASSERT_TRUE(pass);
+}
+
+// N3 with the handler, same rhythm: 10 GETs 600 ms apart, each answered;
+// open at 6000.
+CTEST(nohttp, N3_handler_repeat)
+{
+    tsrv t;
+    ASSERT_TRUE(clock_srv(&t, 2, 0));
+
+    int fd = cli_connect(t.port);
+    ASSERT_TRUE(fd >= 0);
+
+    uint64_t t1      = now_ms();
+    int      replies = 0;
+    long     maxlate = 0;
+
+    for (int i = 0; i < 10; i++)
+    {
+        uint64_t planned = t1 + 600u * (uint64_t)i;
+        sleep_until(planned);
+
+        long late = (long)(now_ms() - planned);
+        if (late > maxlate)
+        {
+            maxlate = late;
+        }
+
+        if (cli_get(fd, "/a", 2000))
+        {
+            replies++;
+        }
+    }
+
+    sleep_until(t1 + 6000);
+    bool open6000 = cli_open(fd);
+    bool pass     = replies == 10 && open6000;
+
+    cell("N3", pass, "replies=%d open@6000=%d max_late_ms=%ld", replies,
+         open6000, maxlate);
+
+    close(fd);
+    srv_stop(&t);
+    ASSERT_TRUE(pass);
+}
+
+// N4 no handler, upgrade: the upgrade is answered and the link works (ping
+// gets its pong), one connection.
+CTEST(nohttp, N4_no_handler_upgrade)
+{
+    tsrv t;
+    ASSERT_TRUE(nohttp_srv(&t));
+
+    vws_cnx* c    = ws_connect(t.port);
+    bool     pong = c != NULL && ws_ping_pong(c);
+    bool     c1   = conns(&t) == 1;
+    bool     pass = c != NULL && pong && c1;
+
+    cell("N4", pass, "upgraded=%d ping->pong=%d conns_1=%d", c != NULL, pong,
+         c1);
+
+    ws_close(c);
+    srv_stop(&t);
+    ASSERT_TRUE(pass);
+}
+
+// N5 no handler, silent: open at 150; closed by the header clock, no byte
+// sent back.
+CTEST(nohttp, N5_no_handler_silent)
+{
+    tsrv t;
+    ASSERT_TRUE(nohttp_srv(&t));
+
+    int      fd = cli_connect(t.port);
+    uint64_t t0 = now_ms();
+    ASSERT_TRUE(fd >= 0);
+
+    sleep_until(t0 + 150);
+    bool     open150 = cli_open(fd);
+    size_t   bytes   = 0;
+    uint64_t tc      = cli_wait_eof(fd, t0 + HDR_MS + SLACK_MS, &bytes);
+    bool     pass    = open150 && tc != 0 && bytes == 0;
+
+    cell("N5", pass, "open@150=%d eof_ms=%ld bytes=%zu (limit %d+%d)", open150,
+         el(tc, t0), bytes, HDR_MS, SLACK_MS);
+
+    close(fd);
+    srv_stop(&t);
+    ASSERT_TRUE(pass);
+}
+
+// N6 no handler, a plain request with a complete upgrade request right behind
+// it, both in one send() call: the connection is closed at the plain request
+// and the upgrade is not answered (no byte sent back).
+CTEST(nohttp, N6_no_handler_plain_then_upgrade)
+{
+    tsrv t;
+    ASSERT_TRUE(nohttp_srv(&t));
+
+    int fd = cli_connect(t.port);
+    ASSERT_TRUE(fd >= 0);
+
+    static const char both[] = NOHTTP_REQ NOHTTP_UPGRADE;
+
+    uint64_t t1   = now_ms();
+    ssize_t  w    = send(fd, both, sizeof(both) - 1, MSG_NOSIGNAL);
+    bool     sent = w == (ssize_t)(sizeof(both) - 1);
+
+    size_t   bytes = 0;
+    uint64_t tc    = cli_wait_eof(fd, t1 + 500, &bytes);
+    bool     pass  = sent && tc != 0 && bytes == 0;
+
+    cell("N6", pass, "one_send=%d eof_ms=%ld (limit 500) bytes=%zu", sent,
+         el(tc, t1), bytes);
+
+    close(fd);
+    srv_stop(&t);
+    ASSERT_TRUE(pass);
+}
+
+//------------------------------------------------------------------------------
 // Connection limit (header limit CAP_HDR_MS except C6)
 //------------------------------------------------------------------------------
 
