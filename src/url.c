@@ -116,7 +116,9 @@ get_part (const char* url, const char *format, int l) {
 // Returns NULL when the scheme is not a known one, or when the scheme is not
 // followed by "://" (for example "ws:/", "ws:" or "mailto:x"). An empty host
 // ("ws://", "ws://:80/x") gives host "". User-info is taken only from the
-// authority, which ends at the first '/', '?' or '#'.
+// authority, which ends at the first '/', '?' or '#'. A URL with a query or a
+// fragment and no path ("http://h?k=v") parses like the same URL with the path
+// "/" written out ("http://h/?k=v").
 url_data_t*
 url_parse (char* url) {
   url_data_t *data = (url_data_t *) calloc(1, sizeof(url_data_t));
@@ -173,9 +175,11 @@ url_parse (char* url) {
     if (data->auth != NULL) auth_len = strlen(data->auth) + 1;
   }
 
+  // The hostname ends where the authority ends: at the first '/', '?' or '#'
+  // (the same bound as the '@' test above).
   char *hostname = (is_ssh)
     ? get_part(tmp_url, "%[^:]", protocol_len + auth_len)
-    : get_part(tmp_url, "%[^/]", protocol_len + auth_len);
+    : get_part(tmp_url, "%[^/?#]", protocol_len + auth_len);
 
   if (!hostname) {
     free(tmp_url);
@@ -212,9 +216,17 @@ url_parse (char* url) {
     data->port = NULL;
   }
 
+  // With no path, the byte after the hostname is the '?' or '#' itself: keep
+  // the whole remainder, so the path built below is "/" followed by the query
+  // or the fragment ("http://h?k=v" gives path "/?k=v").
+  const size_t path_off  = protocol_len + auth_len + hostname_len;
+  const char   path_at   = tmp_url[path_off];
+  const bool   no_path   = (path_at == '?' || path_at == '#');
+  const char*  path_scan = (no_path) ? "%s" : "/%s";
+
   char *tmp_path = (is_ssh)
-    ? get_part(tmp_url, ":%s", protocol_len + auth_len + hostname_len)
-    : get_part(tmp_url, "/%s", protocol_len + auth_len + hostname_len);
+    ? get_part(tmp_url, ":%s", path_off)
+    : get_part(tmp_url, path_scan, path_off);
 
   char *path = (char *) malloc((strlen(tmp_path) + 2));
   if (!path) {

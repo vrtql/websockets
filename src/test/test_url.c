@@ -331,6 +331,9 @@ static const url_parts_t NO_PATH_CASES[] = {
       "key=a@b", NULL },
     { "http://h?next=/x", "http://h/?next=/x",
       NULL, "h", "h", NULL, "/?next=/x", "/", "?next=/x", "next=/x", NULL },
+    // An empty host with a query and no path: host "", as for "ws://".
+    { "http://?k=v", "http:///?k=v",
+      NULL, "", "", NULL, "/?k=v", "/", "?k=v", "k=v", NULL },
 };
 
 static const char* url_show(const char* s)
@@ -416,6 +419,11 @@ CTEST(url, parse_no_path_at_in_query)
 CTEST(url, parse_no_path_slash_in_query)
 {
     url_check_parts(&NO_PATH_CASES[6], NO_PATH_CASES[6].no_path);
+}
+
+CTEST(url, parse_no_path_empty_host_query)
+{
+    url_check_parts(&NO_PATH_CASES[7], NO_PATH_CASES[7].no_path);
 }
 
 CTEST(url, get_hostname_ssh)
