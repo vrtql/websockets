@@ -36,8 +36,10 @@
 //   refused          2000 ms to a closed loopback port: false at once
 //                    (< 200 ms), VE_SYS "Connection failed", not VE_TIMEOUT.
 //   bad_host         "no-such-host.invalid", 2000 ms: false, VE_SYS, not
-//                    VE_TIMEOUT. Skipped (passes with a note) if the name
-//                    resolves.
+//                    VE_TIMEOUT. The lookup is a stub (--wrap=getaddrinfo)
+//                    that refuses this one name, so no name server is asked.
+//                    The library reports "getaddrinfo() failed" once; without
+//                    it a failed lookup looks like a failed connect.
 //
 // Not covered here: the per-address split (attempt i gets time left /
 // addresses left) needs a name with two addresses, one black-holed; it is
@@ -85,6 +87,43 @@
 #include "ctest.h"
 
 static const int WATCHDOG_SECONDS = 60;
+
+// The name that does not resolve. Its lookup is answered here and counted;
+// every other lookup goes to the C library.
+#define BAD_HOST "no-such-host.invalid"
+
+static atomic_int bad_host_lookups = 0;
+
+// The reports of a failed lookup. vws.e keeps only the last error, and that is
+// "Connection failed" for a failed lookup and a failed connect alike, so the
+// cell counts the reports as they come.
+static vws_error_process_cb process_error_before = NULL;
+static int lookup_errors = 0;
+
+static int count_lookup_errors(int code, cstr message)
+{
+    if (code == VE_SYS && strcmp(message, "getaddrinfo() failed") == 0)
+    {
+        lookup_errors++;
+    }
+
+    return process_error_before(code, message);
+}
+
+int __real_getaddrinfo( const char* node, const char* service,
+                        const struct addrinfo* hints, struct addrinfo** res );
+
+int __wrap_getaddrinfo( const char* node, const char* service,
+                        const struct addrinfo* hints, struct addrinfo** res )
+{
+    if (node != NULL && strcmp(node, BAD_HOST) == 0)
+    {
+        bad_host_lookups++;
+        return EAI_NONAME;
+    }
+
+    return __real_getaddrinfo(node, service, hints, res);
+}
 
 //------------------------------------------------------------------------------
 // Helpers
@@ -739,33 +778,28 @@ CTEST(connect_timeout, refused)
 
 CTEST(connect_timeout, bad_host)
 {
-    static const char* host = "no-such-host.invalid";
-
-    // If this sandbox resolves the name anyway, the cell has nothing to show.
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family   = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-
-    if (getaddrinfo(host, "80", &hints, &res) == 0)
-    {
-        freeaddrinfo(res);
-        printf("  bad_host: SKIPPED, %s resolves on this host\n", host);
-        return;
-    }
-
     vws_socket* s = vws_socket_new();
 
+    bad_host_lookups     = 0;
+    lookup_errors        = 0;
+    process_error_before = vws.process_error;
+    vws.process_error    = count_lookup_errors;
+
     uint64_t start = now_ms();
-    bool ok = vws_socket_connect_timeout(s, host, 80, false, 2000);
+    bool ok = vws_socket_connect_timeout(s, BAD_HOST, 80, false, 2000);
     uint64_t elapsed = now_ms() - start;
     uint64_t code    = vws.e.code;
 
+    vws.process_error = process_error_before;
+
     vws_socket_free(s);
 
-    printf("  bad_host: ok=%d code=%llu elapsed=%llu ms\n", ok,
-           (unsigned long long)code, (unsigned long long)elapsed);
+    printf("  bad_host: ok=%d code=%llu elapsed=%llu ms lookups=%d "
+           "lookup errors=%d\n", ok, (unsigned long long)code,
+           (unsigned long long)elapsed, (int)bad_host_lookups, lookup_errors);
 
+    ASSERT_EQUAL(1, bad_host_lookups);   // the library's lookup met the stub
+    ASSERT_EQUAL(1, lookup_errors);      // and its refusal was not ignored
     ASSERT_FALSE(ok);
     ASSERT_TRUE(code == VE_SYS);
     ASSERT_TRUE(code != VE_TIMEOUT);

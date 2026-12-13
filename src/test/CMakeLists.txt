@@ -78,7 +78,6 @@ set(test_targets
   test_example
   test_json
   test_rpc_server
-  test_rpc_client
   test_websocket )
 
 if(BUILD_SERVER)
@@ -148,6 +147,25 @@ if(BUILD_SERVER)
   add_dependencies(test_svr_http_cov static_test_lib)
   add_dependencies(test_svr_http_cov static_lib)
 endif()
+
+# The RPC client test brings its own server: mongoose with the test certificate
+# of the shared SSL harness, so it builds outside the loop above.
+add_executable(test_rpc_client test_rpc_client.c ssl_test_util.c
+  util/mongoose.c)
+target_include_directories(test_rpc_client PRIVATE ${PREFIX}/include)
+target_link_libraries(test_rpc_client PRIVATE
+  static_test_lib static_lib ${OS_LIBS} -lm)
+
+if(WIN32)
+  target_link_libraries(test_rpc_client PRIVATE ws2_32)
+endif()
+
+add_test(NAME test_rpc_client COMMAND test_rpc_client)
+add_dependencies(test_rpc_client static_test_lib static_lib)
+
+add_custom_target(test_rpc_client_leakcheck
+  COMMAND valgrind --leak-check=full --show-reachable=yes
+          --suppressions=${VWS_VALGRIND_SUPPRESS} ./test_rpc_client )
 
 # The async reactor test needs the shared SSL test harness (ssl_test_util.c:
 # D1 localhost-cert trust + the BIO-pair / real-fd TLS control servers) and the
@@ -227,6 +245,8 @@ add_executable(test_connect_timeout test_connect_timeout.c ssl_test_util.c
 target_include_directories(test_connect_timeout PRIVATE ${PREFIX}/include)
 target_link_libraries(test_connect_timeout PRIVATE
   static_test_lib static_lib ${OS_LIBS} -lm)
+# One name is looked up in a stub, so that no name server is asked.
+target_link_options(test_connect_timeout PRIVATE -Wl,--wrap=getaddrinfo)
 
 if(WIN32)
   target_link_libraries(test_connect_timeout PRIVATE ws2_32)
