@@ -1,4 +1,5 @@
 #include <string.h>
+#include <ctype.h>
 #include "url.h"
 
 /**
@@ -49,6 +50,38 @@ strff (const char* ptr, size_t n) {
   }
 
   return strdup(ptr);
+}
+
+
+// Copy of the first n bytes of s as a new string. NULL when n is 0 or when
+// there is no memory.
+static char *
+copy_n (const char* s, size_t n) {
+  if (n == 0) return NULL;
+  char *ret = (char *) malloc(n + 1);
+  if (!ret) return NULL;
+  memcpy(ret, s, n);
+  ret[n] = '\0';
+  return ret;
+}
+
+
+// Copy of s up to the first byte that is in stop, or the end. NULL when that
+// part is empty. (The sscanf "m" modifier is not in every C library.)
+static char *
+copy_until (const char* s, const char* stop) {
+  return copy_n(s, strcspn(s, stop));
+}
+
+
+// Copy of the first word of s: leading white space is skipped and the word
+// ends at the next white space. NULL when there is no word.
+static char *
+copy_word (const char* s) {
+  while (isspace((unsigned char) *s)) s++;
+  size_t n = 0;
+  while (s[n] != '\0' && !isspace((unsigned char) s[n])) n++;
+  return copy_n(s, n);
 }
 
 
@@ -271,23 +304,18 @@ url_parse (char* url) {
   char* tmp_path_new = strff(tmp_path, pathname_len);
   free(tmp_path);
   tmp_path = tmp_path_new;
-  char* search = NULL;
-  sscanf(tmp_path, "%m[^#]", &search);
+  char* search = copy_until(tmp_path, "#");
   data->search = search;
 
   const size_t search_len = search ? strlen(search) : 0;
   free(tmp_path);
 
   if(search) {
-    char* query = NULL;
-    sscanf(search, "?%ms", &query);
-    data->query = query;
+    data->query = (search[0] == '?') ? copy_word(search + 1) : NULL;
   }
 
-  char* hash = NULL;
   tmp_path = strff(path, pathname_len + search_len);
-  sscanf(tmp_path, "%ms", &hash);
-  data->hash = hash;
+  data->hash = copy_word(tmp_path);
   free(tmp_path);
   free(tmp_url);
 
@@ -381,7 +409,7 @@ url_get_host (const char* url) {
 
   if (!hostname) return NULL;
 
-  sscanf(hostname, "%m[^:]", &host);
+  host = copy_until(hostname, ":");
 
   free(hostname);
 
@@ -395,7 +423,7 @@ url_get_pathname (const char* url) {
 
   if (!path) return NULL;
 
-  sscanf(path, "%m[^?]", &pathname);
+  pathname = copy_until(path, "?");
 
   free(path);
 
@@ -479,8 +507,7 @@ url_get_search (const char* url) {
     return NULL;
   }
 
-  char *search = NULL;
-  sscanf(path + strlen(pathname), "%m[^#]", &search);
+  char *search = copy_until(path + strlen(pathname), "#");
 
   free(path);
   free(pathname);
@@ -494,7 +521,7 @@ url_get_query (const char* url) {
   char *query = NULL;
   if (!search) return NULL;
 
-  sscanf(search, "?%ms", &query);
+  if (search[0] == '?') query = copy_word(search + 1);
   free(search);
   return query;
 }
@@ -519,8 +546,7 @@ url_get_hash (const char* url) {
   const size_t search_len   = search ? strlen(search) : 0;
   char *tmp_path = strff(path, pathname_len + search_len);
 
-  char* hash = NULL;
-  sscanf(tmp_path, "%ms", &hash);
+  char* hash = copy_word(tmp_path);
 //  tmp_path = strrwd(tmp_path, pathname_len + search_len);
   free(tmp_path);
   free(pathname);
@@ -543,7 +569,7 @@ url_get_port (const char* url) {
     return NULL;
   }
 
-  sscanf(hostname + strlen(host) + 1, "%ms", &port);
+  port = copy_word(hostname + strlen(host) + 1);
   free(hostname);
   free(host);
   return port;
