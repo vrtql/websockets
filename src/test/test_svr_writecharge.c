@@ -131,6 +131,17 @@ static uint64_t now_ms(void)
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
 
+// printf-style format checking for cell(): the compiler checks
+// the format and its arguments at the callers instead of reporting the
+// vsnprintf in the body as a non-literal format (-Wformat-nonliteral, clang).
+// Compile-time only: no code changes.
+#if defined(__GNUC__) || defined(__clang__)
+#define CELL_FORMAT_PRINTF(fmt, args) __attribute__((format(printf, fmt, args)))
+#else
+#define CELL_FORMAT_PRINTF(fmt, args)
+#endif
+
+CELL_FORMAT_PRINTF(3, 4)
 static void cell(cstr id, bool pass, cstr fmt, ...)
 {
     char    m[256];

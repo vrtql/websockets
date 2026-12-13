@@ -2652,6 +2652,17 @@ static int64_t hb_rel(uint64_t t)
     return (t == 0) ? -1 : (int64_t)(t - hb_start);
 }
 
+// printf-style format checking for hb_evt(): the compiler checks
+// the format and its arguments at the callers instead of reporting the
+// vsnprintf in the body as a non-literal format (-Wformat-nonliteral, clang).
+// Compile-time only: no code changes.
+#if defined(__GNUC__) || defined(__clang__)
+#define HB_FORMAT_PRINTF(fmt, args) __attribute__((format(printf, fmt, args)))
+#else
+#define HB_FORMAT_PRINTF(fmt, args)
+#endif
+
+HB_FORMAT_PRINTF(1, 2)
 static void hb_evt(const char* fmt, ...)
 {
     pthread_mutex_lock(&hb_log_lock);

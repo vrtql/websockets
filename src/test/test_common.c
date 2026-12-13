@@ -234,7 +234,7 @@ CTEST2(test, base64)
 
 CTEST2(test, buffer)
 {
-    vws_buffer* buffer = vws_buffer_new(&buffer);
+    vws_buffer* buffer = vws_buffer_new();
 
     // Append data to the buffer
     cstr data1 = "Hello, ";

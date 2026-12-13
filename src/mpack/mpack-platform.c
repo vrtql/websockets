@@ -34,6 +34,18 @@ MPACK_SILENCE_WARNINGS_BEGIN
 #if MPACK_DEBUG
 
 #if MPACK_STDIO
+// printf-style format attribute on these two definitions only, so that the
+// vsnprintf in their bodies is not a non-literal format (-Wformat-nonliteral,
+// clang). The declarations in mpack-platform.h are unchanged: mpack_assert()
+// passes two unused trailing arguments, so callers are not format-checked
+// (see the note at mpack_assert() in mpack-platform.h). No code changes.
+#if defined(__GNUC__) || defined(__clang__)
+#define MPACK_PLATFORM_FORMAT_PRINTF(fmt, args) __attribute__((format(printf, fmt, args)))
+#else
+#define MPACK_PLATFORM_FORMAT_PRINTF(fmt, args)
+#endif
+
+MPACK_PLATFORM_FORMAT_PRINTF(1, 2)
 void mpack_assert_fail_format(const char* format, ...) {
     char buffer[512];
     va_list args;
@@ -44,6 +56,7 @@ void mpack_assert_fail_format(const char* format, ...) {
     mpack_assert_fail_wrapper(buffer);
 }
 
+MPACK_PLATFORM_FORMAT_PRINTF(1, 2)
 void mpack_break_hit_format(const char* format, ...) {
     char buffer[512];
     va_list args;
