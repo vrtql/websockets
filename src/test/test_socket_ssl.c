@@ -525,7 +525,11 @@ CTEST(socket_ssl, write_flush_false)
     setsockopt(s.sockfd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
     s.flush = false;
 
-    size_t big = 64 * 1024;
+    // Far more than the socket buffers of both ends can hold: some systems
+    // take 64 KiB on loopback at once, whatever SO_SNDBUF says. The client
+    // never reads the echo, so the server stops reading and the write cannot
+    // complete.
+    size_t big = 16 * 1024 * 1024;
     char*  buf = (char*)malloc(big);
     memset(buf, 'f', big);
     ssize_t n = vws_socket_write(&s, (ucstr)buf, big);

@@ -194,7 +194,7 @@ static unsigned char* s2_mpack(uint32_t r, size_t* len)
 
     for (uint32_t i = 0; i < r; i++)
     {
-        char key[8];
+        char key[16];   // "k" + up to 10 digits; 6 bytes are sent
         snprintf(key, sizeof(key), "k%05u", (unsigned)i);
         b[n++] = 0xa6;
         memcpy(b + n, key, 6);

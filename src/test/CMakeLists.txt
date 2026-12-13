@@ -13,6 +13,15 @@ set(CMAKE_REQUIRED_LINK_OPTIONS "-fsanitize=address")
 check_c_compiler_flag("-fsanitize=address" HAVE_ASAN)
 unset(CMAKE_REQUIRED_LINK_OPTIONS)
 
+# A join with a time limit, declared by <pthread.h> (glibc). Where it is not,
+# test_svr_loop_nowait waits with a limit of its own.
+include(CheckSymbolExists)
+set(CMAKE_REQUIRED_DEFINITIONS -D_GNU_SOURCE)
+set(CMAKE_REQUIRED_LIBRARIES Threads::Threads)
+check_symbol_exists(pthread_timedjoin_np "pthread.h" HAVE_PTHREAD_TIMEDJOIN_NP)
+unset(CMAKE_REQUIRED_DEFINITIONS)
+unset(CMAKE_REQUIRED_LIBRARIES)
+
 #-------------------------------------------------------------------------------
 # Test programs
 #-------------------------------------------------------------------------------
@@ -106,6 +115,17 @@ foreach(x ${test_targets})
   add_dependencies(${x} static_test_lib)
   add_dependencies(${x} static_lib)
 endforeach(x)
+
+# test_svr_sigpipe reads the signal state of its server process. Where
+# <procfs.h> describes a thread (illumos), it reads the binary /proc files.
+if(TARGET test_svr_sigpipe)
+  include(CheckStructHasMember)
+  check_struct_has_member(lwpstatus_t pr_lwphold "procfs.h"
+    HAVE_PROCFS_LWPSTATUS LANGUAGE C)
+  if(HAVE_PROCFS_LWPSTATUS)
+    target_compile_definitions(test_svr_sigpipe PRIVATE HAVE_PROCFS_LWPSTATUS)
+  endif()
+endif()
 
 # test_svr_http_cov: same build as the loop above, plus a countdown --wrap on
 # BIO_new (accept-key allocation failure on the upgrade path).
@@ -920,6 +940,10 @@ if(BUILD_SERVER)
     ${CMAKE_CURRENT_SOURCE_DIR}/.. ${PREFIX}/include)
   target_link_libraries(test_svr_loop_nowait PRIVATE
     static_test_lib static_lib ${OS_LIBS} -lm)
+  if(HAVE_PTHREAD_TIMEDJOIN_NP)
+    target_compile_definitions(test_svr_loop_nowait PRIVATE
+      HAVE_PTHREAD_TIMEDJOIN_NP)
+  endif()
   add_test(NAME test_svr_loop_nowait COMMAND test_svr_loop_nowait)
   add_dependencies(test_svr_loop_nowait static_test_lib static_lib)
 

@@ -600,7 +600,7 @@ static unsigned char* lim_mpack(uint32_t r, uint32_t h, size_t* len)
 
         for (uint32_t i = 0; i < c; i++)
         {
-            char key[8];
+            char key[16];   // "k" + up to 10 digits; 6 bytes are used
             snprintf(key, sizeof(key), "k%05u", (unsigned)i);
             b[n++] = 0xa6;
             memcpy(b + n, key, 6);

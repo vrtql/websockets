@@ -1474,6 +1474,8 @@ static void* run_stop(void* arg)
     return NULL;
 }
 
+#ifdef HAVE_PTHREAD_TIMEDJOIN_NP
+
 // True if fn returned within ms
 static bool returns_in(void* (*fn)(void*), int ms)
 {
@@ -1486,6 +1488,55 @@ static bool returns_in(void* (*fn)(void*), int ms)
 
     return pthread_timedjoin_np(t, NULL, &ts) == 0;
 }
+
+#else
+
+// No timed join here: the thread marks its own end, the caller polls the mark
+// up to the bound and joins only a thread that has set it.
+typedef struct
+{
+    void* (*fn)(void*);
+    atomic_int done;
+} timed_call;
+
+static void* run_timed_call(void* arg)
+{
+    timed_call* call = (timed_call*)arg;
+    call->fn(NULL);
+    atomic_store(&call->done, 1);
+    return NULL;
+}
+
+// True if fn returned within ms
+static bool returns_in(void* (*fn)(void*), int ms)
+{
+    timed_call* call = (timed_call*)vws.malloc(sizeof(timed_call));
+    call->fn         = fn;
+    atomic_init(&call->done, 0);
+
+    pthread_t t;
+    pthread_create(&t, NULL, run_timed_call, call);
+
+    uint64_t end = uv_hrtime() + (uint64_t)ms * 1000000;
+
+    while (atomic_load(&call->done) == 0)
+    {
+        if (uv_hrtime() >= end)
+        {
+            // Still running: it keeps its own call, which is not freed.
+            return false;
+        }
+
+        vws_msleep(5);
+    }
+
+    pthread_join(t, NULL);
+    vws.free(call);
+
+    return true;
+}
+
+#endif // HAVE_PTHREAD_TIMEDJOIN_NP
 
 // One stop cell. A server with one worker that is in the middle of answering
 // a peer; the responses queue full or not; then the stop, which joins the
@@ -2848,7 +2899,7 @@ static void hb_write_batch(int fd, int nmsg, bool pong)
 
     for (int i = 0; i < nmsg; i++)
     {
-        char text[8];
+        char text[16];
         snprintf(text, sizeof(text), "m%d", i);
         append_frame(out, text);
     }

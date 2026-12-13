@@ -37,6 +37,12 @@
 //        the trials, so the restore has one to take off
 //     A4 one worker tid (not the loop, not the stopper) SigBlk bit 13 CLEAR;
 //        printed (stopper printed too)
+//     A1-A4 are read from /proc, whose form is the system's own. illumos
+//     (HAVE_PROCFS_LWPSTATUS): the binary files /proc/<child>/sigact (A1, A2)
+//     and /proc/<child>/lwp/<lwp>/lwpstatus and lwpname (A3, A3b, A4); the
+//     loop thread is lwp 1 there. Every other system: the text files named
+//     above. A system that does not have them FAILS here: A1-A4 are never
+//     skipped.
 //     serves a fresh request, then the parent sends "stop":
 //     A5 child, after vws_tcp_svr_run returns: SIGPIPE not blocked
 //        (pthread_sigmask query) and not pending (sigpending)
@@ -77,6 +83,10 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+
+#ifdef HAVE_PROCFS_LWPSTATUS
+#include <procfs.h>
+#endif
 
 #include "server.h"
 
@@ -382,6 +392,128 @@ static void report_status(cstr when, int status)
     fflush(stdout);
 }
 
+// What A1-A4 need from /proc, one set of functions per system. A mask has bit
+// (signal - 1) set for each signal in it. Each function returns 1 and fills
+// its outputs, or 0 if it could not read them.
+//
+//   proc_actions  signals the process ignores (ign) and catches (cgt)
+//   proc_thread   signals blocked on (blk) and pending for (pnd) one thread
+//   proc_comm     the name of one thread
+//   loop_tid      id of the child's main thread, which runs the loop
+//   PROC_THREADS  directory with one entry per thread
+
+#ifdef HAVE_PROCFS_LWPSTATUS
+
+#define PROC_THREADS "/proc/%d/lwp"
+
+static uint64_t set_mask(const sigset_t* set)
+{
+    uint64_t mask = 0;
+
+    for (int sig = 1; sig <= 64; sig++)
+    {
+        if (sigismember(set, sig) == 1)
+        {
+            mask |= 1ULL << (sig - 1);
+        }
+    }
+
+    return mask;
+}
+
+// /proc/<pid>/sigact is an array of struct sigaction; entry 0 is signal 1.
+static int proc_actions(pid_t pid, uint64_t* ign, uint64_t* cgt)
+{
+    char path[128];
+    snprintf(path, sizeof(path), "/proc/%d/sigact", (int)pid);
+
+    FILE* f = fopen(path, "r");
+    if (f == NULL)
+    {
+        return 0;
+    }
+
+    struct sigaction sa;
+    int              sig = 0;
+
+    *ign = 0;
+    *cgt = 0;
+
+    while (sig < 64 && fread(&sa, sizeof(sa), 1, f) == 1)
+    {
+        sig++;
+
+        if (sa.sa_handler == SIG_IGN)
+        {
+            *ign |= 1ULL << (sig - 1);
+        }
+        else if (sa.sa_handler != SIG_DFL)
+        {
+            *cgt |= 1ULL << (sig - 1);
+        }
+    }
+
+    fclose(f);
+
+    return (sig >= SIGPIPE) ? 1 : 0;   // the entry of SIGPIPE was read
+}
+
+static int proc_thread(pid_t pid, pid_t tid, uint64_t* blk, uint64_t* pnd)
+{
+    char path[128];
+    snprintf(path, sizeof(path), "/proc/%d/lwp/%d/lwpstatus",
+             (int)pid, (int)tid);
+
+    FILE* f = fopen(path, "r");
+    if (f == NULL)
+    {
+        return 0;
+    }
+
+    lwpstatus_t st;
+    size_t      n = fread(&st, sizeof(st), 1, f);
+    fclose(f);
+
+    if (n != 1 || (pid_t)st.pr_lwpid != tid)
+    {
+        return 0;
+    }
+
+    *blk = set_mask(&st.pr_lwphold);
+    *pnd = set_mask(&st.pr_lwppend);
+
+    return 1;
+}
+
+static int proc_comm(pid_t pid, pid_t tid, char* buf, size_t len)
+{
+    char path[128];
+    snprintf(path, sizeof(path), "/proc/%d/lwp/%d/lwpname",
+             (int)pid, (int)tid);
+
+    FILE* f = fopen(path, "r");
+    if (f == NULL)
+    {
+        return 0;
+    }
+
+    size_t n = fread(buf, 1, len - 1, f);   // padded with zeros, no newline
+    fclose(f);
+    buf[n] = 0;
+
+    return (n > 0) ? 1 : 0;
+}
+
+static pid_t loop_tid(pid_t pid)
+{
+    (void)pid;
+    return 1;
+}
+
+#else
+
+#define PROC_THREADS "/proc/%d/task"
+
 // Read a hex mask line ("SigBlk:\t0000000000001000") from a /proc status
 // file. Returns 1 and fills *out, or 0 if the file or key is missing.
 static int proc_mask(cstr path, cstr key, uint64_t* out)
@@ -432,6 +564,32 @@ static int proc_comm(pid_t pid, pid_t tid, char* buf, size_t len)
     return 1;
 }
 
+static int proc_actions(pid_t pid, uint64_t* ign, uint64_t* cgt)
+{
+    char path[128];
+    snprintf(path, sizeof(path), "/proc/%d/status", (int)pid);
+
+    return proc_mask(path, "SigIgn", ign) == 1 &&
+           proc_mask(path, "SigCgt", cgt) == 1;
+}
+
+static int proc_thread(pid_t pid, pid_t tid, uint64_t* blk, uint64_t* pnd)
+{
+    char path[128];
+    snprintf(path, sizeof(path), "/proc/%d/task/%d/status",
+             (int)pid, (int)tid);
+
+    return proc_mask(path, "SigBlk", blk) == 1 &&
+           proc_mask(path, "SigPnd", pnd) == 1;   // thread-pending
+}
+
+static pid_t loop_tid(pid_t pid)
+{
+    return pid;
+}
+
+#endif
+
 static int trial_count(void)
 {
     cstr v = getenv("SIGPIPE_TRIALS");
@@ -451,6 +609,84 @@ static int trial_count(void)
 //------------------------------------------------------------------------------
 // The cells
 //------------------------------------------------------------------------------
+
+static void check_signal_state(pid_t pid, char mode)
+{
+    //> A1-A4: the child's signal state while it serves.
+    char path[128];
+    uint64_t ign = 0, cgt = 0, blk = 0, pnd = 0;
+
+    pid_t loop = loop_tid(pid);
+
+    ASSERT_TRUE(proc_actions(pid, &ign, &cgt) == 1);
+    ASSERT_TRUE(proc_thread(pid, loop, &blk, &pnd) == 1);
+
+    printf("svr_sigpipe: A1 SigIgn=%016llx bit13=%d (want 0)\n",
+           (unsigned long long)ign, (ign & SIGPIPE_BIT) ? 1 : 0);
+    printf("svr_sigpipe: A2 SigCgt=%016llx bit13=%d (want %d)\n",
+           (unsigned long long)cgt, (cgt & SIGPIPE_BIT) ? 1 : 0,
+           (mode == MODE_H) ? 1 : 0);
+    printf("svr_sigpipe: A3 loop tid %d SigBlk=%016llx bit13=%d (want 1)\n",
+           (int)loop, (unsigned long long)blk, (blk & SIGPIPE_BIT) ? 1 : 0);
+    printf("svr_sigpipe: A3b loop tid %d SigPnd=%016llx bit13=%d (want 1)\n",
+           (int)loop, (unsigned long long)pnd, (pnd & SIGPIPE_BIT) ? 1 : 0);
+
+    // A4: one worker tid = any task that is neither the loop nor the stopper.
+    pid_t    worker  = 0;
+    uint64_t wblk    = 0;
+    pid_t    stopper = 0;
+    uint64_t sblk    = 0;
+
+    snprintf(path, sizeof(path), PROC_THREADS, (int)pid);
+    DIR* d = opendir(path);
+    ASSERT_TRUE(d != NULL);
+
+    struct dirent* e;
+    while ((e = readdir(d)) != NULL)
+    {
+        pid_t tid = (pid_t)atoi(e->d_name);
+        if (tid <= 0 || tid == loop)
+        {
+            continue;
+        }
+
+        char comm[64] = { 0 };
+        proc_comm(pid, tid, comm, sizeof(comm));
+
+        uint64_t m = 0;
+        uint64_t p = 0;
+        if (proc_thread(pid, tid, &m, &p) == 0)
+        {
+            continue;
+        }
+
+        if (strcmp(comm, "stopper") == 0)
+        {
+            stopper = tid;
+            sblk    = m;
+        }
+        else if (worker == 0)
+        {
+            worker = tid;
+            wblk   = m;
+        }
+    }
+    closedir(d);
+
+    printf("svr_sigpipe: A4 worker tid %d SigBlk=%016llx bit13=%d (want 0); "
+           "stopper tid %d SigBlk=%016llx bit13=%d\n",
+           (int)worker, (unsigned long long)wblk, (wblk & SIGPIPE_BIT) ? 1 : 0,
+           (int)stopper, (unsigned long long)sblk,
+           (sblk & SIGPIPE_BIT) ? 1 : 0);
+    fflush(stdout);
+
+    ASSERT_TRUE((ign & SIGPIPE_BIT) == 0);                             // A1
+    ASSERT_TRUE(((cgt & SIGPIPE_BIT) != 0) == (mode == MODE_H));        // A2
+    ASSERT_TRUE((blk & SIGPIPE_BIT) != 0);                             // A3
+    ASSERT_TRUE((pnd & SIGPIPE_BIT) != 0);                             // A3b
+    ASSERT_TRUE(worker != 0);                                          // A4
+    ASSERT_TRUE((wblk & SIGPIPE_BIT) == 0);                            // A4
+}
 
 static void run_case(char mode)
 {
@@ -565,86 +801,7 @@ static void run_case(char mode)
     printf("svr_sigpipe: RESULT: server alive after %d resets\n", trials);
     fflush(stdout);
 
-    //> A1-A4: the child's signal state while it serves.
-    char path[128];
-    uint64_t ign = 0, cgt = 0, blk = 0, pnd = 0;
-
-    snprintf(path, sizeof(path), "/proc/%d/status", (int)pid);
-    ASSERT_TRUE(proc_mask(path, "SigIgn", &ign) == 1);
-    ASSERT_TRUE(proc_mask(path, "SigCgt", &cgt) == 1);
-
-    snprintf(path, sizeof(path), "/proc/%d/task/%d/status", (int)pid, (int)pid);
-    ASSERT_TRUE(proc_mask(path, "SigBlk", &blk) == 1);
-    ASSERT_TRUE(proc_mask(path, "SigPnd", &pnd) == 1);   // thread-pending
-
-    printf("svr_sigpipe: A1 SigIgn=%016llx bit13=%d (want 0)\n",
-           (unsigned long long)ign, (ign & SIGPIPE_BIT) ? 1 : 0);
-    printf("svr_sigpipe: A2 SigCgt=%016llx bit13=%d (want %d)\n",
-           (unsigned long long)cgt, (cgt & SIGPIPE_BIT) ? 1 : 0,
-           (mode == MODE_H) ? 1 : 0);
-    printf("svr_sigpipe: A3 loop tid %d SigBlk=%016llx bit13=%d (want 1)\n",
-           (int)pid, (unsigned long long)blk, (blk & SIGPIPE_BIT) ? 1 : 0);
-    printf("svr_sigpipe: A3b loop tid %d SigPnd=%016llx bit13=%d (want 1)\n",
-           (int)pid, (unsigned long long)pnd, (pnd & SIGPIPE_BIT) ? 1 : 0);
-
-    // A4: one worker tid = any task that is neither the loop nor the stopper.
-    pid_t    worker  = 0;
-    uint64_t wblk    = 0;
-    pid_t    stopper = 0;
-    uint64_t sblk    = 0;
-
-    snprintf(path, sizeof(path), "/proc/%d/task", (int)pid);
-    DIR* d = opendir(path);
-    ASSERT_TRUE(d != NULL);
-
-    struct dirent* e;
-    while ((e = readdir(d)) != NULL)
-    {
-        pid_t tid = (pid_t)atoi(e->d_name);
-        if (tid <= 0 || tid == pid)
-        {
-            continue;
-        }
-
-        char comm[64] = { 0 };
-        proc_comm(pid, tid, comm, sizeof(comm));
-
-        char tpath[128];
-        snprintf(tpath, sizeof(tpath), "/proc/%d/task/%d/status",
-                 (int)pid, (int)tid);
-
-        uint64_t m = 0;
-        if (proc_mask(tpath, "SigBlk", &m) == 0)
-        {
-            continue;
-        }
-
-        if (strcmp(comm, "stopper") == 0)
-        {
-            stopper = tid;
-            sblk    = m;
-        }
-        else if (worker == 0)
-        {
-            worker = tid;
-            wblk   = m;
-        }
-    }
-    closedir(d);
-
-    printf("svr_sigpipe: A4 worker tid %d SigBlk=%016llx bit13=%d (want 0); "
-           "stopper tid %d SigBlk=%016llx bit13=%d\n",
-           (int)worker, (unsigned long long)wblk, (wblk & SIGPIPE_BIT) ? 1 : 0,
-           (int)stopper, (unsigned long long)sblk,
-           (sblk & SIGPIPE_BIT) ? 1 : 0);
-    fflush(stdout);
-
-    ASSERT_TRUE((ign & SIGPIPE_BIT) == 0);                             // A1
-    ASSERT_TRUE(((cgt & SIGPIPE_BIT) != 0) == (mode == MODE_H));        // A2
-    ASSERT_TRUE((blk & SIGPIPE_BIT) != 0);                             // A3
-    ASSERT_TRUE((pnd & SIGPIPE_BIT) != 0);                             // A3b
-    ASSERT_TRUE(worker != 0);                                          // A4
-    ASSERT_TRUE((wblk & SIGPIPE_BIT) == 0);                            // A4
+    check_signal_state(pid, mode);
 
     //> It must still serve a new client.
     fd = dial(port);

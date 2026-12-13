@@ -96,6 +96,12 @@ static SSL_CTX* server_ctx_tls12(void)
     SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
     SSL_CTX_set_max_proto_version(ctx, TLS1_2_VERSION);
 
+    // OpenSSL 3 servers refuse a client-initiated renegotiation unless this
+    // option is set; OpenSSL 1.1.1 accepts it. The renegotiation cells need it.
+#ifdef SSL_OP_ALLOW_CLIENT_RENEGOTIATION
+    SSL_CTX_set_options(ctx, SSL_OP_ALLOW_CLIENT_RENEGOTIATION);
+#endif
+
     if (SSL_CTX_use_certificate_file(ctx, SSL_TEST_LOCALHOST_CERT,
                                      SSL_FILETYPE_PEM) != 1 ||
         SSL_CTX_use_PrivateKey_file(ctx, SSL_TEST_LOCALHOST_KEY,

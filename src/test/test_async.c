@@ -779,7 +779,9 @@ CTEST(async, ssl_partial_write_flush)
     int sndbuf = 4096;
     setsockopt(d.sock.sockfd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
 
-    size_t n = 64 * 1024;
+    // More than the socket buffers of both ends can hold: some systems take
+    // 64 KiB on loopback at once, whatever SO_SNDBUF says.
+    size_t n = 2 * 1024 * 1024;
     raw_send_n(&d, 'p', n);
 
     for (int i = 0; i < 500 && (size_t)srv.rx < n; i++)
