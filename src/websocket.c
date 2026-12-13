@@ -37,7 +37,7 @@
  * @param c The websocket connection.
  * @return Returns true if the connection is successful, false otherwise.
  */
-static bool cnx_connect();
+static bool cnx_connect(vws_cnx* c);
 
 /**
  * @brief Connect to a websocket server with a time limit (0 or less: none).

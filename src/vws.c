@@ -33,8 +33,21 @@
 // Utility functions
 //------------------------------------------------------------------------------
 
+// printf-style format checking for the variadic functions below. It tells the
+// compiler that their format argument is a printf format, so the format
+// (with its arguments) is checked at the callers instead of being
+// a "format string is not a string literal" (-Wformat-nonliteral) in the body.
+// Compile-time only: no code changes. Not in vws.h, so the public API is the
+// same.
+#if defined(__GNUC__) || defined(__clang__)
+#define VWS_FORMAT_PRINTF(fmt, args) __attribute__((format(printf, fmt, args)))
+#else
+#define VWS_FORMAT_PRINTF(fmt, args)
+#endif
+
 // Function to handle the submission of an error by default
-static int vws_error_default_submit(int code, cstr message, ...);
+static int vws_error_default_submit(int code, cstr message, ...)
+    VWS_FORMAT_PRINTF(2, 3);
 
 // Function to clear an error by default
 static void vws_error_clear_default();
@@ -153,6 +166,7 @@ void vws_trace_unlock()
 #endif
 }
 
+VWS_FORMAT_PRINTF(2, 3)
 void vws_trace(vws_log_level_t level, const char* format, ...)
 {
     if (level < 0 || level >= VL_LEVEL_COUNT)
@@ -604,6 +618,7 @@ void vws_buffer_free(vws_buffer* buffer)
     }
 }
 
+VWS_FORMAT_PRINTF(2, 3)
 void vws_buffer_printf(vws_buffer* buffer, cstr format, ...)
 {
     va_list args, args_copy;

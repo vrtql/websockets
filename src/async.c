@@ -214,13 +214,10 @@ static async_result async_read(vws_async* a)
 
     if (s->ssl != NULL)
     {
-        int total = 0;
-
         // Drain decrypted data to EXHAUSTION (SSL_pending may hold app data the
         // raw poll() cannot see).
         while ((n = ssl_read_nosigpipe(s->ssl, data, (int)size)) > 0)
         {
-            total += (int)n;
             vws_buffer_append(s->buffer, data, n);
 
             if (n < size && SSL_pending(s->ssl) == 0)
