@@ -18,7 +18,8 @@ body
 {
   background-color: white;
   margin: 40px auto;
-  width: 960px;
+  max-width: 960px;
+  padding: 0 15px;
   font-family: "Roboto", sans-serif; "Helvetica Neue", Helvetica, Arial, sans-serif;
   font-size: 18px;
   line-height: 1.2;
@@ -493,6 +494,11 @@ p.copyright
 {
   padding: 0px 0px 3px 20px;
   background-color: #ffffff;
+}
+
+.programlisting, .screen
+{
+  overflow-x: auto;
 }
 
 .programlisting

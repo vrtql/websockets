@@ -16,8 +16,8 @@ vrtql_msg* reply = vrtql_rpc_exec(rpc, req);
 
 if (reply != NULL)
 {
-    cstr rc = vrtql_msg_get_header(reply, "rc");
-    printf("Return code: %s\n", rc);
+    cstr rc = vrtql_msg_get_header(reply, "c");
+    printf("Return code: %s\n", rc != NULL ? rc : "none");
     vrtql_msg_free(reply);
 }
 

@@ -15,7 +15,7 @@
     }
 
     // Send a BINARY frame
-    vws_frame_send_binary(cnx, "Hello, world!", 14);
+    vws_frame_send_binary(cnx, (ucstr)"Hello, world!", 14);
 
     // Receive frame
     reply = vws_frame_recv(cnx);

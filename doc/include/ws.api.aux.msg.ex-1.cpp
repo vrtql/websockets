@@ -1,4 +1,5 @@
 #include <vws/message.h>
+#include <stdio.h>
 
 int main()
 {

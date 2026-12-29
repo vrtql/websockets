@@ -35,7 +35,5 @@
   <xi:include href="ws.intro.xml" xmlns:xi="http://www.w3.org/2001/XInclude" />
   <xi:include href="ws.api.xml" xmlns:xi="http://www.w3.org/2001/XInclude" />
 
-  <index id="ws.index"/>
-
 </book>
 

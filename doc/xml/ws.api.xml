@@ -63,7 +63,7 @@ are expressed in terms of frames. Specifically, a message is one or more frames,
 terminated by a frame with the <literal>FIN</literal> bit set. So a message can
 consist of a single frame with the <literal>FIN</literal> bit set. Alternately,
 a message can consist of multiple frames, the last of which has the
-<literal>FIN</literal> bet set. In this latter case, the first frame contains
+<literal>FIN</literal> bit set. In this latter case, the first frame contains
 the frame type (<literal>TEXT</literal> or
 <literal>BINARY</literal>). Subsequent frames in the chain are of type
 <literal>CONTINUATION</literal> (another frame type). The last frame composing
@@ -85,12 +85,12 @@ the message. This covers the structural part of the API.</para>
 
 <section id="ws.api.client.functions"><title>Functions</title>
 
-<para>The functional part of the API operates on these object &mdash;
+<para>The functional part of the API operates on these objects &mdash;
 connections, frames and messages. Thus the functions are divided into three
 parts, based on the object they operate on. Of necessity the first object you
 must deal with is the connection. You must make a connection before you can send
-and receive anything. To this end there is the <function><cr
-f="websocket.h">vws_connect</cr>()</function> <function><cr
+and receive anything. To this end there are the <function><cr
+f="websocket.h">vws_connect</cr>()</function> and <function><cr
 f="websocket.h">vws_disconnect</cr>()</function> functions. You start by
 creating a connection object by calling <function><cr
 f="websocket.h">vws_cnx_new</cr>()</function>. Once you have that you can
@@ -101,40 +101,20 @@ connect and disconnect. The following illustrates this process:
 </para>
 
 <para>The <function><cr f="socket.h">vws_socket_set_timeout</cr>()</function> is
-thrown in there for illustration purposes. This is how you can adjust your
-timeout value. If you want no timeout at all (blocking indefinitely until
+thrown in there for illustration purposes. This is how you can adjust the
+timeout for sending and receiving. Call it after connecting: without an open
+connection it fails and changes nothing. To limit the time that connecting
+takes, use <function><cr f="websocket.h">vws_connect_timeout</cr>()</function>.
+If you want no timeout at all (blocking indefinitely until
 something happens on the socket), you can set the timeout to -1. Additionally,
-the <function><cr f="websocket.h">vws_socket_is_connected</cr>()</function> is
+the <function><cr f="socket.h">vws_socket_is_connected</cr>()</function> is
 the way to tell if your socket is still connected. Should you receive an error
 or a timeout when attempting to send or receive, you can use this function to
 determine if the connection has been terminated. Finally there is the
-<function><cr f="websocket.h">vws_socket_is_connected</cr>()</function> function
+<function><cr f="websocket.h">vws_disconnect</cr>()</function> function
 which terminates the connection. The connection object can be reused to connect
 to another host. If you are done with it then you must call <function><cr
 f="websocket.h">vws_cnx_free</cr>()</function> to free its memory.</para>
-
-<note><title>Windows Timeout Limitation</title>
-
-  <para>There is a limitation to the timeout value of -1 in Windows with respect
-  to making connections. The timeout value is used in two places in the code:
-  (1) <function>setsockopt()</function> which affects the timeout of connecting
-  and (2) in <function>poll()</function> which affects timeout of socket reads
-  and writes. Using -1 for <function>poll()</function> works the same on all
-  platforms, causing it to block indefinitely. With respect to
-  <function>setsockopt()</function>, the code internally sets it to zero when
-  making this call to achive blocking. That is to say, when it sees a timeout of
-  -1, when calling <function>setsockopt()</function> it must pass it a value of
-  zero in order to make the socket blocking in this respect. It makes this
-  adjustment internally. However this does not work on Windows. This effectively
-  <emphasis>disables</emphasis> blocking. The only solution is to use the
-  maximum value which is determined by the Windows <literal>DWORD</literal> type
-  &mdash; a signed 32-bit integer. So in the case of Windows when you set the
-  timeout to -1, the library internally uses the max <literal>DWORD</literal>
-  value (4294967295) which sets the blocking timeout to 136.17 years. So while
-  this workaround is limited, should your program need to block for more than
-  136.17 years, you will likely not be around to see the bug in practice.</para>
-
-</note>
 
 <para>Next comes messages. The <function><cr
 f="websocket.h">vws_msg_send_text</cr>()</function>, <function><cr
@@ -177,7 +157,7 @@ wire (with the <literal>FIN</literal> bit set). This works for creating single
 multiple frames, you will need to use <function><cr
 f="websocket.h">vws_frame_send</cr>()</function>, which allows you to modify the
 frame attributes explicitly to your liking doing things like setting the
-<literal>FIN</literal> but to zero. You first create a frame using <function><cr
+<literal>FIN</literal> bit to zero. You first create a frame using <function><cr
 f="websocket.h">vws_frame_new</cr>()</function>. Once you have modified the
 frame to your liking, you send it out with <function><cr
 f="websocket.h">vws_frame_send</cr>()</function>. The following code illustrates
@@ -189,8 +169,8 @@ using these functions to create a message spanning two frames:
 
 <para>As frames arrive they are put on a receive queue. The <function><cr
 f="websocket.h">vws_frame_recv</cr>()</function> function checks this queue and
-returns the first one it finds. If the queue is empty then it intiates a socket
-read and waits until the a frame arrives. If no frame arrives within the given
+returns the first one it finds. If the queue is empty then it initiates a socket
+read and waits until a frame arrives. If no frame arrives within the given
 timeout, it will return <literal>NULL</literal>. The <function><cr
 f="websocket.h">vws_msg_recv</cr>()</function> function works by the exact same
 logic but with messages.
@@ -203,7 +183,7 @@ logic but with messages.
   happens to be part of a series of frames composing a message, and then you
   call <function><cr f="websocket.h">vws_msg_recv</cr>()</function> to pull a
   message, you will get a corrupted message because you manually pulled one of
-  its frame out off the queue which should have been there as part of the
+  its frames off the queue which should have been there as part of the
   message. So if you use both of these functions together you will need to pay
   attention to the frames you pull and take note of the message state based on
   that frame’s type. If you see that that frame is part of a series of frames
@@ -234,14 +214,14 @@ connection model with an optional timeout. This keeps the API simple and
 intuitive. Typically from the client-side this is what you want. The underlying
 socket read (<function><cr f="socket.c">vws_socket_read</cr>()</function>) and
 write (<function><cr f="socket.c">vws_socket_write</cr>()</function>) operations
-are implemented using the operating systems’s <function>poll()</function>
+are implemented using the operating system’s <function>poll()</function>
 facility, which provides the combination of blocking and timeout. As such, you
 can send messages/frames and easily wait for responses to arrive with the option
 of a timeout for error detection. Concurrency in this model would be employed
 with threads rather than non-blocking I/O. Multiple connections can operate
 independently within the threads they are created in. The only limitation is
 that a connection should only be used within the thread it was created in, as it
-relies on a thread-local variable (<varname>vrtql</varname>) for error handling
+relies on a thread-local variable (<varname>vws</varname>) for error handling
 and tracing.</para>
 
 </section> <!-- ws.api.client.summary -->
@@ -252,46 +232,46 @@ and tracing.</para>
 
 <para>The common facilities encompass error handling, memory management, and
 tracing. These are consolidated in a thread-local global variable named
-<classname><cr f="vrtql.h">vrtql</cr></classname>. As this variable is
+<classname><cr f="vws.h">vws</cr></classname>. As this variable is
 thread-local, each thread maintains its independent copy.</para>
 
 <section id="ws.api.aux.errors"><title>Error Handling</title>
 
 <para>Error handling in the API is facilitated through the usage of a code and a
 human-readable string. These are encapsulated within an instance of the
-<classname><cr f="vrtql.h">vrtql_error_value</cr></classname> structure, kept in
-<varname>vrtql.e</varname> member. Error handling is done through the
-<function>vrtql.error()</function> and
-<function>vrtql.process_error()</function> function pointers. The
-<function>vrtql.error()</function> function submits an error for processing and
-the <function>vrtql.process_error()</function> takes action on the error. You
-can customize both of these handlers by assiging them to different
-functions. The default implementation for <function>vrtql.error()</function> is
-<function><cr f="vrtql.c">vrtql_error_default_submit</cr>()</function> whereas
-the default implementation for <function>vrtql.process_error()</function> is
-<function><cr f="vrtql.c">vrtql_error_default_process</cr>()</function>.</para>
+<classname><cr f="vws.h">vws_error_value</cr></classname> structure, kept in
+<varname>vws.e</varname> member. Error handling is done through the
+<function>vws.error()</function> and
+<function>vws.process_error()</function> function pointers. The
+<function>vws.error()</function> function submits an error for processing and
+the <function>vws.process_error()</function> takes action on the error. You
+can customize both of these handlers by assigning them to different
+functions. The default implementation for <function>vws.error()</function> is
+<function>vws_error_default_submit()</function> whereas
+the default implementation for <function>vws.process_error()</function> is
+<function>vws_error_default_process()</function>.</para>
 
 </section> <!-- ws.api.aux.errors -->
 
 <section id="ws.api.aux.tracing"><title>Tracing</title>
 
 <para>Tracing is a mechanism for logging debug information and is managed by the
-<function>vrtql.trace()</function> function. Tracing outputs log messages
-associated with different severity levels (DEBUG, INFO, WARNING, ERROR), with
-the level determined by the first parameter of
-<varname>vrtql.tracelevel</varname>. The default level is zero which disables
+<function>vws.trace()</function> function. Tracing outputs log messages
+associated with different severity levels (DEBUG, INFO, WARNING, ERROR), given
+by its first parameter. How much is traced is set in
+<varname>vws.tracelevel</varname>. The default level is zero which disables
 all tracing. Other levels are defined by the <classname><cr
-f="message.h">vrtql_tl_t</cr></classname> enum.</para>
+f="vws.h">vws_tl_t</cr></classname> enum.</para>
 
 </section> <!-- ws.api.aux.tracing -->
 
 <section id="ws.api.aux.memory"><title>Memory Management</title>
 
 <para>The library provides memory management functions that include error
-handling mechanisms. These functions are <function>vrtql.malloc()</function>,
-<function>vrtql.calloc()</function>, <function>vrtql.realloc()</function> and
-<function>vrtql.free()</function>. These all call the underlying OS functions
-but you can provide alternate implementations by assiging new functions.</para>
+handling mechanisms. These functions are <function>vws.malloc()</function>,
+<function>vws.calloc()</function>, <function>vws.realloc()</function> and
+<function>vws.free()</function>. These all call the underlying OS functions
+but you can provide alternate implementations by assigning new functions.</para>
 
 </section> <!-- ws.api.aux.memory -->
 </section> <!-- ws.api.memory -->
@@ -366,8 +346,8 @@ are passed to the <varname>out_of_band</varname> callback handler.</para>
 f="rpc.h">vrtql_rpc_invoke</cr>()</function>, which is a higher-level
 convenience function. It calls <function><cr
 f="rpc.h">vrtql_rpc_exec</cr>()</function> internally but additionally
-translates the response's <literal>"rc"</literal> (return code) and
-<literal>"msg"</literal> (message) headers into the thread-local error state
+translates the response's <literal>"c"</literal> (return code) and
+<literal>"m"</literal> (message) headers into the thread-local error state
 (<varname>vws.e.code</varname> and <varname>vws.e.text</varname>). If the
 response contains content, it is copied into the <varname>rpc->val</varname>
 buffer. This function takes ownership of the request message &mdash; the caller

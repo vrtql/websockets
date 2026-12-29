@@ -35,7 +35,7 @@ MQTT.</para>
 Illumos/Solaris and Windows. It is fully commented and well-documented.
 Furthermore, the code is under a permissive license (MIT) allowing its use in
 commercial (closed-source) applications. The build system (CMake) includes
-built-in support to for cross-compiling from Linux/BSD to Windows, provided
+built-in support for cross-compiling from Linux/BSD to Windows, provided
 MinGW compiler and tools are installed on the host system. Instructions on
 cross-compiling are covered in <xref linkend="ws.build.windows"/>.</para>
 

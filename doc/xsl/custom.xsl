@@ -56,9 +56,9 @@
 <xsl:template match="d:cr">
   <a>
     <xsl:attribute name="href">
-      <xsl:text>https://vrtql.github.io/ws-code-doc/root/codebrowser/src/</xsl:text>
+      <xsl:text>https://github.com/vrtql/websockets/blob/main/src/</xsl:text>
       <xsl:value-of select="@f" disable-output-escaping="yes"/>
-      <xsl:text>.html#</xsl:text>
+      <xsl:text>#</xsl:text>
       <xsl:value-of select="text()" disable-output-escaping="yes"/>
     </xsl:attribute>
     <xsl:apply-templates/>
@@ -139,7 +139,7 @@
 
 <!-- <xsl:param name="suppress.navigation" select="1"/> -->
 
-<xsl:param name="html.stylesheet" select="'screen.css docbook.css'"></xsl:param>
+<xsl:param name="html.stylesheet" select="'docbook.css'"></xsl:param>
 
 <xsl:param name="html.ext" select="'.html'"/>
 
@@ -148,6 +148,11 @@
 <xsl:param name="funcsynopsis.style" select="ansi"></xsl:param>
 
 <xsl:param name="root.filename" select="root"></xsl:param>
+
+<!-- Phones: use the width of the screen -->
+<xsl:template name="user.head.content">
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+</xsl:template>
 
 <xsl:template name="user.header.navigation">
   <!--

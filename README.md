@@ -93,7 +93,7 @@ While frames are the unit on the wire, applications generally work in terms of
 **messages** — one or more frames terminated by a frame with the `FIN` bit set.
 The deeper frame taxonomy (opcodes, masking, control frames) is covered under
 [Advanced Topics](#advanced-topics). For the full reference, see the
-[online documentation](https://vrtql.github.io/ws/ws.html).
+[online documentation](https://vrtql.github.io/websockets/).
 
 ## Usage
 
@@ -153,10 +153,6 @@ int main(void)
     // Create connection object
     vws_cnx* cnx = vws_cnx_new();
 
-    // Set connection timeout to 2 seconds (the default is 10). This applies
-    // both to connect() and to read operations (i.e. poll()).
-    vws_socket_set_timeout((vws_socket*)cnx, 2);
-
     // Uncomment to print each frame as it is sent and received
     // vws.tracelevel = VT_PROTOCOL;
 
@@ -167,6 +163,11 @@ int main(void)
         vws_cnx_free(cnx);
         return 1;
     }
+
+    // Set the timeout for sending and receiving to 2 seconds (the default is
+    // 10). This needs an open connection. To limit the time that connecting
+    // takes, use vws_connect_timeout().
+    vws_socket_set_timeout((vws_socket*)cnx, 2);
 
     // Send a TEXT frame, then a BINARY message. The binary call takes a length,
     // so the payload may hold zero bytes. Both return < 0 on error.
@@ -469,7 +470,7 @@ $ make
 
 ## Documentation
 
-Full documentation is located [here](https://vrtql.github.io/ws/ws.html).
+Full documentation is located [here](https://vrtql.github.io/websockets/).
 
 ## Feature Summary
 
