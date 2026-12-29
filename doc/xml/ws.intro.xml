@@ -1,0 +1,298 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<!DOCTYPE book [
+<!ENTITY % doc.mod SYSTEM "doc.mod" >
+%doc.mod;
+]>
+
+<chapter version="5.0"
+    xml:id="ws.intro"
+    xmlns="http://docbook.org/ns/docbook"
+    xmlns:xlink="http://www.w3.org/1999/xlink"
+    xmlns:xi="http://www.w3.org/2001/XInclude"
+    xmlns:svg="http://www.w3.org/2000/svg"
+    xmlns:mml="http://www.w3.org/1998/Math/MathML"
+    xmlns:html="http://www.w3.org/1999/xhtml"
+    xmlns:db="http://docbook.org/ns/docbook">
+
+<title>Introduction</title>
+
+<section id="ws.intro.about"><title>Project Overview</title>
+
+<para>VRTQL WebSockets is a robust and performance-oriented WebSocket library
+written in C. It provides a simple yet flexible API for building WebSocket
+clients. It supports all standard WebSocket features including text
+and binary messages, ping/pong frames, control frames and includes built-in
+OpenSSL support.</para>
+
+<para>The motivation behind the project is to have a portable WebSockets client
+library under a permissive license (MIT) which feels like a traditional socket
+API (blocking with optional timeout) which can also provide a foundation for
+some additional messaging features similar to (but lighter weight than) AMQP and
+MQTT.</para>
+
+<para>The code compiles and runs on Linux, FreeBSD, NetBSD, OpenBSD, OS X,
+Illumos/Solaris and Windows. It is fully commented and well-documented.
+Furthermore, the code is under a permissive license (MIT) allowing its use in
+commercial (closed-source) applications. The build system (CMake) includes
+built-in support to for cross-compiling from Linux/BSD to Windows, provided
+MinGW compiler and tools are installed on the host system. Instructions on
+cross-compiling are covered in <xref linkend="ws.build.windows"/>.</para>
+
+<para>The client-side API is simple and flexible. Connections wait (block) for
+responses and can employ a timeout in which to take action if a response does
+not arrive in a timely manner (or at all). The API is threadsafe in so far as
+each connection must be maintained in its own thread. All global structures and
+common services (error-reporting and tracing) use thread-local variables. The
+API runs atop the native operating system’s networking facilities, using
+<function>poll()</function> and thus no additional libraries are
+required.</para>
+
+<note><title>Experimental Async Reactor</title>
+
+  <para>The library also contains an experimental, non-blocking,
+  single-connection asynchronous reactor (<filename>src/async.h</filename>)
+  driven by <function>poll()</function>. It is presently low-level
+  foundation: its ergonomic public interface stabilizes with the forthcoming C++
+  <classname>Channel</classname> wrapper and will be documented once that wrapper
+  lands. It is not yet part of the supported public API.</para>
+
+</note>
+
+<note><title>Recent Changes</title>
+
+  <para>The current release is a hardening release. It adds wire-reachable
+  denial-of-service protections (a frame-size cap and additional parser guards),
+  fixes a number of send-path and concurrency defects, widens the HTTP
+  status-code accessor to a full <type>int</type>, and introduces the
+  experimental asynchronous reactor described above together with an expanded
+  test suite.</para>
+
+</note>
+
+</section> <!-- ws.intro.about -->
+
+<section id="ws.intro.ws"><title>WebSocket Overview</title>
+
+<para>WebSockets significantly enhance the capabilities of web applications
+compared to standard HTTP or raw TCP connections. They enable real-time data
+exchange with reduced latency due to the persistent connection, making them
+ideal for applications like live chat, gaming, real-time trading, and live
+sports updates.</para>
+
+<para>Several large-scale applications and platforms utilize WebSockets today,
+including Slack, WhatsApp, and Facebook for real-time messaging. WebSockets are
+also integral to the functionality of collaborative coding platforms like
+Microsoft's Visual Studio Code Live Share. On the server-side, many popular
+software systems support WebSocket, including Node.js, Apache, and Nginx.</para>
+
+<section id="ws.overview.ws.bg"><title>Background</title>
+
+<para>Websockets emerged in the late 2000s in response to the growing need for
+real-time, bidirectional communication in web applications. The goal was to
+provide a standardized way for web servers to send content to browsers without
+being prompted by the user, and vice versa. In December 2011 they were
+standardized by the Internet Engineering Task Force (IETF) in RFC 6455. They now
+enjoy wide support and integration in modern browsers, smartphones, IoT devices
+and server software. They have become a fundamental technology in modern web
+applications.</para>
+
+</section> <!-- ws.intro.ws.bg-->
+
+<section id="ws.overview.concepts"><title>Concepts and Operation</title>
+
+<para>Unlike traditional HTTP connections, which are stateless and
+unidirectional, WebSocket connections are stateful and bidirectional. The
+connection is established through an HTTP handshake (HTTP Upgrade request),
+which is then upgraded to a WebSocket connection if the server supports it. The
+connection remains open until explicitly closed, enabling low-latency data
+exchange.</para>
+
+<para>The WebSocket protocol communicates through a series of data units called
+frames. Each WebSocket frame has a maximum size of 2^64 bytes (but the actual
+size limit may be smaller due to network or system constraints). There are
+several types of frames, including text frames, binary frames, continuation
+frames, and control frames.</para>
+
+<para>While the protocol permits very large frames, this library enforces a
+maximum frame size to guard against malformed or hostile peers. A single frame
+whose payload length exceeds <constant>VWS_MAX_FRAME_SIZE</constant> &mdash; 64
+MiB by default &mdash; is rejected as a frame error
+(<constant>FRAME_ERROR</constant>) before any allocation is attempted. This
+limit is a compile-time tunable, defined as a <literal>#define</literal> in
+<filename>src/websocket.c</filename>; it may be raised and the library
+recompiled should your application require larger frames.</para>
+
+<para>Text frames contain Unicode text data, while binary frames carry binary
+data. Continuation frames allow for larger messages to be broken down into
+smaller chunks. Control frames handle protocol-level interactions and include
+close frames, ping frames, and pong frames. The close frame is used to terminate
+a connection, ping frames are for checking the liveness of the connection, and
+pong frames are responses to ping frames.</para>
+
+</section> <!-- ws.intro.ws.concepts-->
+
+</section> <!-- ws.intro.overview -->
+
+<section id="ws.build"><title>Building and Installing</title>
+
+<section id="ws.build.src"><title>Building from Source</title>
+
+<para>In order to build the code you need CMake version 3.15 or higher on your
+system. Build as follows:
+
+<screen>
+<prompt>$</prompt> git clone https://github.com/vrtql/websockets.git
+<prompt>$</prompt> cd websockets
+<prompt>$</prompt> cmake .
+<prompt>$</prompt> make
+<prompt>$</prompt> sudo make install
+</screen>
+
+</para>
+
+<para>Several CMake options control what is built and how. Each is passed on the
+<command>cmake</command> command line in the usual way, for example
+<literal>cmake -DVWS_TSAN=ON .</literal>. The available options are:
+
+<itemizedlist>
+
+<listitem><para><varname>ASAN</varname> (default <literal>OFF</literal>) builds
+the library and tests with the AddressSanitizer instrumentation for detecting
+memory errors.</para></listitem>
+
+<listitem><para><varname>VWS_TSAN</varname> (default <literal>OFF</literal>)
+builds the library and tests with the ThreadSanitizer instrumentation for
+detecting data races. Like <varname>ASAN</varname>, it is intended for
+development and testing and should be left off for production builds.</para>
+</listitem>
+
+</itemizedlist>
+
+</para>
+
+<para>Unit tests are located in <filename>src/test</filename>. As a basic test of
+operation, you can run the <filename>test_websocket</filename> test. To run it,
+first start the server as follows:
+
+<screen>
+<prompt>$</prompt> cd src/test
+<prompt>$</prompt> ./echo_server
+</screen>
+
+This is a small echo server used for testing. After it is started, run
+<filename>test_websocket</filename> to see that everything is working:
+
+<screen>
+<prompt>$</prompt> ./test_websocket
+TEST 1/4 test:send_receive
+
++----------------------------------------------------+
+| Frame Sent                                         |
++----------------------------------------------------+
+  header:   6 bytes
+  fin:      1
+  opcode:   1
+  mask:     1 (0xb95d570f)
+  payload:  7 bytes
+
+da 32 39 7b dc 33 23
+------------------------------------------------------
+
++----------------------------------------------------+
+| Frame Received                                     |
++----------------------------------------------------+
+  header:   2 bytes
+  fin:      1
+  opcode:   1
+  mask:     0 (0x00000000)
+  payload:  7 bytes
+
+  .
+  .
+  .
+</screen>
+
+This will connect to the server and run various send/receive tests dumping the
+frames sent to and received from the server to the console.</para>
+
+</section> <!-- ws.build.src -->
+
+<section id="ws.build.windows"><title>Cross Compiling</title>
+
+<para>You must have the requisite MinGW compiler and tools installed on your
+system. For Debian/Devuan you would install these as follows:
+
+<screen>
+<prompt>$</prompt> sudo apt-get install mingw-w64 mingw-w64-tools mingw-w64-common \
+                  g++-mingw-w64-x86-64 mingw-w64-x86-64-dev
+</screen>
+
+</para>
+
+<para>You will need to have OpenSSL for Windows on your system as well. If you
+don't have it you can build as follows. First download the version you want to
+build. Here we will use <filename>openssl-1.1.1u.tar.gz</filename> as an
+example. Create the install directory you intend to put OpenSSL in. For example:
+
+<screen>
+<prompt>$</prompt> mkdir ~/mingw
+</screen>
+
+Build OpenSSL. You want to ensure you set the <literal>--prefix</literal> to the
+directory you specified above. This is where OpenSSL will install to.
+
+<screen>
+<prompt>$</prompt> cd /tmp
+<prompt>$</prompt> tar xzvf openssl-1.1.1u.tar.gz
+<prompt>$</prompt> cd openssl-1.1.1u
+<prompt>$</prompt> ./Configure --cross-compile-prefix=x86_64-w64-mingw32- \
+              --prefix=~/mingw shared mingw64 no-tests
+<prompt>$</prompt> make
+<prompt>$</prompt> make DESTDIR=~/mingw install
+</screen>
+
+Now within the <filename>websockets</filename> project. Modify the
+<varname>CMAKE_FIND_ROOT_PATH</varname> in the
+<filename>config/windows-toolchain.cmake</filename> file to point to where you
+installed OpenSSL. The line to modify is shown in bold below:
+
+<programlisting>
+set(CMAKE_SYSTEM_NAME Windows)
+set(TOOLCHAIN_PREFIX x86_64-w64-mingw32)
+
+# cross compilers to use for C, C++
+set(CMAKE_C_COMPILER ${TOOLCHAIN_PREFIX}-gcc)
+set(CMAKE_CXX_COMPILER ${TOOLCHAIN_PREFIX}-g++)
+set(CMAKE_Fortran_COMPILER ${TOOLCHAIN_PREFIX}-gfortran)
+set(CMAKE_RC_COMPILER ${TOOLCHAIN_PREFIX}-windres)
+
+# Set to where you have it installed
+<strong>set(CMAKE_FIND_ROOT_PATH "/home/bubba/mingw/openssl")</strong>
+
+# modify default behavior of FIND_XXX() commands
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+</programlisting>
+
+In this example it would be
+<filename>~/mingw/openssl</filename> (you might want to use full path). Then
+invoke CMake as follows:
+
+<screen>
+<prompt>$</prompt> cmake -DCMAKE_TOOLCHAIN_FILE=config/windows-toolchain.cmake
+</screen>
+
+Then build as normal:
+
+<screen>
+  <prompt>$</prompt> make
+</screen>
+</para>
+
+</section> <!-- ws.build.windows -->
+
+</section> <!-- ws.build -->
+
+</chapter> <!-- ws.intro -->
