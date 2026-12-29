@@ -1,0 +1,344 @@
+<html><head><meta http-equiv="Content-Type" content="text/html; charset=UTF-8"><title>Chapter 2. C API</title><link rel="stylesheet" type="text/css" href="docbook.css"><meta name="generator" content="DocBook XSL Stylesheets V1.79.2"><link rel="home" href="index.html" title="VRTQL WebSocket Library"><link rel="up" href="index.html" title="VRTQL WebSocket Library"><link rel="prev" href="ws.build.html" title="3. Building and Installing"><link rel="next" href="ws.api.aux.html" title="2. Common Facilities"><meta xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" name="viewport" content="width=device-width, initial-scale=1"></head><body bgcolor="white" text="black" link="#0000FF" vlink="#840084" alink="#0000FF"><div class="navheader"><table width="100%" summary="Navigation header" class="navtable"><tr><th colspan="3" align="center">Chapter 2. C API</th></tr><tr><td width="20%" align="left"><a accesskey="p" href="ws.build.html">Prev</a> </td><th width="60%" align="center"> </th><td width="20%" align="right"> <a accesskey="n" href="ws.api.aux.html">Next</a></td></tr></table><hr></div><div class="chapter"><div class="titlepage"><div><div><h1 class="title"><a name="ws.api"></a>Chapter 2. C API</h1></div></div></div><div class="toc"><p><b>Table of Contents</b></p><dl class="toc"><dt><span class="section"><a href="ws.api.html#ws.api.client">1. The Client API</a></span></dt><dd><dl><dt><span class="section"><a href="ws.api.html#ws.api.client.structures">1.1. Structures</a></span></dt><dt><span class="section"><a href="ws.api.html#ws.api.client.functions">1.2. Functions</a></span></dt><dt><span class="section"><a href="ws.api.html#ws.api.client.summary">1.3. Summary</a></span></dt></dl></dd><dt><span class="section"><a href="ws.api.aux.html">2. Common Facilities</a></span></dt><dd><dl><dt><span class="section"><a href="ws.api.aux.html#ws.api.aux.errors">2.1. Error Handling</a></span></dt><dt><span class="section"><a href="ws.api.aux.html#ws.api.aux.tracing">2.2. Tracing</a></span></dt><dt><span class="section"><a href="ws.api.aux.html#ws.api.aux.memory">2.3. Memory Management</a></span></dt></dl></dd><dt><span class="section"><a href="ws.api.msg.html">3. The Message API</a></span></dt><dt><span class="section"><a href="ws.api.rpc.html">4. RPC API</a></span></dt><dd><dl><dt><span class="section"><a href="ws.api.rpc.html#ws.api.rpc.client">4.1. Client-Side RPC</a></span></dt></dl></dd></dl></div><p>The API is built around WebSocket constructs: frames, messages and
+connections, as you would expect. It is designed to be simple and intuitive,
+managing all the painful detail work behind the scenes so that you can focus on
+building the application. It is designed for single connections, operates
+synchronously, and builds on the native networking services of the operating
+system.</p><div class="section"><div class="titlepage"><div><div><h2 class="title" style="clear: both"><a name="ws.api.client"></a>1. The Client API</h2></div></div></div><div class="section"><div class="titlepage"><div><div><h3 class="title"><a name="ws.api.client.structures"></a>1.1. Structures</h3></div></div></div><p>There are three objects in the C API: connection (<code class="classname"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/websocket.h#L352">vws_cnx</a></code>), frame (<code class="classname"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/websocket.h#L162">vws_frame</a></code>) and message (<code class="classname"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/websocket.h#L283">vws_msg</a></code>). Frames have the following binary
+form:
+
+</p><pre class="programlisting">
+            /* An RFC 6455 message frame
+            **
+            **    0                   1                   2                   3
+            **    0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
+            **   +-+-+-+-+-------+-+-------------+-------------------------------+
+            **   |F|R|R|R| opcode|M| Payload len |    Extended payload length    |
+            **   |I|S|S|S|  (4)  |A|     (7)     |             (16/64)           |
+            **   |N|V|V|V|       |S|             |   (if payload len==126/127)   |
+            **   | |1|2|3|       |K|             |                               |
+            **   +-+-+-+-+-------+-+-------------+ - - - - - - - - - - - - - - - +
+            **   |     Extended payload length continued, if payload len == 127  |
+            **   + - - - - - - - - - - - - - - - +-------------------------------+
+            **   |                               | Masking-key, if MASK set to 1 |
+            **   +-------------------------------+-------------------------------+
+            **   | Masking-key (continued)       |          Payload Data         |
+            **   +-------------------------------- - - - - - - - - - - - - - - - +
+            **   :                     Payload Data continued ...                :
+            **   + - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - +
+            **   |                     Payload Data continued ...                |
+            **   +---------------------------------------------------------------+
+            */
+</pre><p>
+
+While frames are a concrete object in the standard, messages are not. Messages
+are expressed in terms of frames. Specifically, a message is one or more frames,
+terminated by a frame with the <code class="literal">FIN</code> bit set. So a message can
+consist of a single frame with the <code class="literal">FIN</code> bit set. Alternately,
+a message can consist of multiple frames, the last of which has the
+<code class="literal">FIN</code> bit set. In this latter case, the first frame contains
+the frame type (<code class="literal">TEXT</code> or
+<code class="literal">BINARY</code>). Subsequent frames in the chain are of type
+<code class="literal">CONTINUATION</code> (another frame type). The last frame composing
+the message will have the <code class="literal">FIN</code> bit set, signifying the end of
+the message. This covers the structural part of the API.</p><div class="note" style="margin-left: 0.5in; margin-right: 0.5in;"><h3 class="title">Maximum Frame Size</h3><p>The library caps the payload length of a single frame at
+  <code class="constant">VWS_MAX_FRAME_SIZE</code> (64 MiB by default). A frame whose
+  payload exceeds this limit is rejected as a frame error
+  (<code class="constant">FRAME_ERROR</code>) before any memory is allocated for it. The
+  cap is a compile-time tunable defined in <code class="filename">src/websocket.c</code>;
+  see <a class="xref" href="ws.intro.ws.html#ws.overview.concepts" title="2.2. Concepts and Operation">Section 2.2, “Concepts and Operation”</a> for further detail.</p></div></div><div class="section"><div class="titlepage"><div><div><h3 class="title"><a name="ws.api.client.functions"></a>1.2. Functions</h3></div></div></div><p>The functional part of the API operates on these objects —
+connections, frames and messages. Thus the functions are divided into three
+parts, based on the object they operate on. Of necessity the first object you
+must deal with is the connection. You must make a connection before you can send
+and receive anything. To this end there are the <code class="function"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/websocket.h#L449">vws_connect</a>()</code> and <code class="function"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/websocket.h#L489">vws_disconnect</a>()</code> functions. You start by
+creating a connection object by calling <code class="function"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/websocket.h#L498">vws_cnx_new</a>()</code>. Once you have that you can
+connect and disconnect. The following illustrates this process:
+
+</p><pre class="programlisting">
+<span class="preprocessor">#include</span> <span class="string">&lt;vws/websocket.h&gt;</span>
+<span class="preprocessor">#include</span> <span class="string">&lt;assert.h&gt;</span>
+<span class="preprocessor">#include</span> <span class="string">&lt;stdio.h&gt;</span>
+
+<span class="type">int</span> <span class="function-name">main</span>()
+{
+    <span class="comment-delimiter">// </span><span class="comment">Create connection object
+</span>    <span class="type">vws_cnx</span>* <span class="variable-name">cnx</span> = vws_cnx_new();
+
+    <span class="comment-delimiter">// </span><span class="comment">Connect. This will automatically use SSL if "wss" scheme is used.
+</span>    <span class="type">cstr</span> <span class="variable-name">uri</span> = <span class="string">"ws://localhost:8181/websocket"</span>;
+    <span class="keyword">if</span> (vws_connect(cnx, uri) == <span class="constant">false</span>)
+    {
+        printf(<span class="string">"Failed to connect to the WebSocket server\n"</span>);
+        vws_cnx_free(cnx);
+        <span class="keyword">return</span> 1;
+    }
+
+    <span class="comment-delimiter">// </span><span class="comment">Set the timeout for sending and receiving to 2 seconds (the default is
+</span>    <span class="comment-delimiter">// </span><span class="comment">10). This needs an open connection. To limit the time that connecting
+</span>    <span class="comment-delimiter">// </span><span class="comment">takes, use vws_connect_timeout().
+</span>    vws_socket_set_timeout((<span class="type">vws_socket</span>*)cnx, 2);
+
+    <span class="comment-delimiter">// </span><span class="comment">Can check connection state this way. Should always be true here as we
+</span>    <span class="comment-delimiter">// </span><span class="comment">just successfully connected.
+</span>    assert(vws_socket_is_connected((<span class="type">vws_socket</span>*)cnx) == <span class="constant">true</span>);
+
+    <span class="comment-delimiter">//</span><span class="comment">
+</span>    <span class="comment-delimiter">// </span><span class="comment">{ Do stuff: send and receive messages/frames }
+</span>    <span class="comment-delimiter">//</span><span class="comment">
+</span>
+    <span class="comment-delimiter">// </span><span class="comment">Disconnect
+</span>    vws_disconnect(cnx);
+
+    <span class="comment-delimiter">// </span><span class="comment">Free the connection
+</span>    vws_cnx_free(cnx);
+
+    <span class="keyword">return</span> 0;
+}
+</pre><p>
+
+</p><p>The <code class="function"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/socket.h#L205">vws_socket_set_timeout</a>()</code> is
+thrown in there for illustration purposes. This is how you can adjust the
+timeout for sending and receiving. Call it after connecting: without an open
+connection it fails and changes nothing. To limit the time that connecting
+takes, use <code class="function"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/websocket.h#L469">vws_connect_timeout</a>()</code>.
+If you want no timeout at all (blocking indefinitely until
+something happens on the socket), you can set the timeout to -1. Additionally,
+the <code class="function"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/socket.h#L234">vws_socket_is_connected</a>()</code> is
+the way to tell if your socket is still connected. Should you receive an error
+or a timeout when attempting to send or receive, you can use this function to
+determine if the connection has been terminated. Finally there is the
+<code class="function"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/websocket.h#L489">vws_disconnect</a>()</code> function
+which terminates the connection. The connection object can be reused to connect
+to another host. If you are done with it then you must call <code class="function"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/websocket.h#L520">vws_cnx_free</a>()</code> to free its memory.</p><p>Next comes messages. The <code class="function"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/websocket.h#L618">vws_msg_send_text</a>()</code>, <code class="function"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/websocket.h#L629">vws_msg_send_binary</a>()</code>, <code class="function"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/websocket.h#L641">vws_msg_send_data</a>()</code> and <code class="function"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/websocket.h#L652">vws_msg_recv</a>()</code> deal in messages but work in
+terms of frames. The send functions send messages out as a single frame. The
+receive function collects incoming frames until it gets one with the
+<code class="literal">FIN</code> bit set. Then it concatenates the data from all frames in
+the sequence, forming a single message which it provides as the return
+value. The following illustrates using this API to send and receive messages:
+
+</p><pre class="programlisting">
+    <span class="comment-delimiter">// </span><span class="comment">Send a TEXT message
+</span>    vws_msg_send_text(cnx, <span class="string">"Hello, world!"</span>);
+
+    <span class="comment-delimiter">// </span><span class="comment">Receive websocket message
+</span>    <span class="type">vws_msg</span>* <span class="variable-name">reply</span> = vws_msg_recv(cnx);
+
+    <span class="keyword">if</span> (reply == <span class="constant">NULL</span>)
+    {
+        <span class="comment-delimiter">// </span><span class="comment">There was no message received and it resulted in timeout
+</span>    }
+    <span class="keyword">else</span>
+    {
+        <span class="comment-delimiter">// </span><span class="comment">Free message
+</span>        vws_msg_free(reply);
+    }
+
+    <span class="comment-delimiter">// </span><span class="comment">Send a BINARY message
+</span>    vws_msg_send_binary(cnx, (<span class="type">ucstr</span>)<span class="string">"Hello, world!"</span>, 14);
+
+    <span class="comment-delimiter">// </span><span class="comment">Receive websocket message
+</span>    reply = vws_msg_recv(cnx);
+
+    <span class="keyword">if</span> (reply == <span class="constant">NULL</span>)
+    {
+        <span class="comment-delimiter">// </span><span class="comment">There was no message received and it resulted in timeout
+</span>    }
+    <span class="keyword">else</span>
+    {
+        <span class="comment-delimiter">// </span><span class="comment">Free message
+</span>        vws_msg_free(reply);
+    }
+</pre><p>
+
+</p><p>If you need more fine-grained control, you can deal directly in frames if
+you need to. There are equivalent functions to send and receive frames:
+<code class="function"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/websocket.h#L573">vws_frame_send_text</a>()</code>, <code class="function">
+<a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/websocket.h#L584">vws_frame_send_binary</a>()</code>, <code class="function"> <a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/websocket.h#L596">vws_frame_send_data</a>()</code> and <code class="function"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/websocket.h#L675">vws_frame_recv</a>()</code>. The following illustrates
+using this API to send and receive frames (which is virtually identical to
+messages):
+
+</p><pre class="programlisting">
+    <span class="comment-delimiter">// </span><span class="comment">Send a TEXT frame
+</span>    vws_frame_send_text(cnx, <span class="string">"Hello, world!"</span>);
+
+    <span class="comment-delimiter">// </span><span class="comment">Receive frame
+</span>    <span class="type">vws_frame</span>* <span class="variable-name">reply</span> = vws_frame_recv(cnx);
+
+    <span class="keyword">if</span> (reply == <span class="constant">NULL</span>)
+    {
+        <span class="comment-delimiter">// </span><span class="comment">There was no message received and it resulted in timeout
+</span>    }
+    <span class="keyword">else</span>
+    {
+        <span class="comment-delimiter">// </span><span class="comment">Free message
+</span>        vws_frame_free(reply);
+    }
+
+    <span class="comment-delimiter">// </span><span class="comment">Send a BINARY frame
+</span>    vws_frame_send_binary(cnx, (<span class="type">ucstr</span>)<span class="string">"Hello, world!"</span>, 14);
+
+    <span class="comment-delimiter">// </span><span class="comment">Receive frame
+</span>    reply = vws_frame_recv(cnx);
+
+    <span class="keyword">if</span> (reply == <span class="constant">NULL</span>)
+    {
+        <span class="comment-delimiter">// </span><span class="comment">There was no message received and it resulted in timeout
+</span>    }
+    <span class="keyword">else</span>
+    {
+        <span class="comment-delimiter">// </span><span class="comment">Free frame
+</span>        vws_frame_free(reply);
+    }
+</pre><p>
+
+</p><p>If you need even more control over that regarding your frame construction,
+you can use <code class="function"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/websocket.h#L596">vws_frame_send_data</a>()</code>
+and <code class="function"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/websocket.h#L608">vws_frame_send</a>()</code>. The first
+function takes data and a frame type, also referred to as the
+<code class="literal">opcode</code> (types are defined in the <code class="classname"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/websocket.h#L157">frame_type_t</a></code> enum). This will create a data
+frame of that type containing the data passed in and then send it out on the
+wire (with the <code class="literal">FIN</code> bit set). This works for creating single
+<code class="literal">TEXT</code>, <code class="literal">BINARY</code>, <code class="literal">PING</code> and
+<code class="literal">PONG</code> frames. However if you want to create a message spanning
+multiple frames, you will need to use <code class="function"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/websocket.h#L608">vws_frame_send</a>()</code>, which allows you to modify the
+frame attributes explicitly to your liking doing things like setting the
+<code class="literal">FIN</code> bit to zero. You first create a frame using <code class="function"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/websocket.h#L192">vws_frame_new</a>()</code>. Once you have modified the
+frame to your liking, you send it out with <code class="function"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/websocket.h#L608">vws_frame_send</a>()</code>. The following code illustrates
+using these functions to create a message spanning two frames:
+
+</p><pre class="programlisting">
+    <span class="type">ucstr</span> <span class="variable-name">data</span>;
+    <span class="type">size_t</span> <span class="variable-name">size</span>;
+
+    <span class="comment-delimiter">// </span><span class="comment">Create first frame of two in message
+</span>    data = (<span class="type">ucstr</span>)<span class="string">"Lorem ipsum"</span>;
+    size = 11;
+    <span class="type">vws_frame</span>* <span class="variable-name">f</span> = vws_frame_new(data, size, BINARY_FRAME);
+
+    <span class="comment-delimiter">// </span><span class="comment">Modify frame to flip FIN off
+</span>    f-&gt;fin = 0;
+
+    <span class="comment-delimiter">// </span><span class="comment">Send frame. Note: this function takes ownership of frame and frees it. Do
+</span>    <span class="comment-delimiter">// </span><span class="comment">NOT attempt to use frame pointer after making this call (without
+</span>    <span class="comment-delimiter">// </span><span class="comment">allocating a new one).
+</span>    vws_frame_send(cnx, f);
+
+    <span class="comment-delimiter">// </span><span class="comment">Send the next frame as continuation. The FIN bit is automatically set to
+</span>    <span class="comment-delimiter">// </span><span class="comment">1, completing message.
+</span>    data = (<span class="type">ucstr</span>)<span class="string">" dolor sit amet"</span>;
+    size = 15;
+    vws_frame_send_data(cnx, data, size, CONTINUATION_FRAME);
+</pre><p>
+
+</p><p>As frames arrive they are put on a receive queue. The <code class="function"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/websocket.h#L675">vws_frame_recv</a>()</code> function checks this queue and
+returns the first one it finds. If the queue is empty then it initiates a socket
+read and waits until a frame arrives. If no frame arrives within the given
+timeout, it will return <code class="literal">NULL</code>. The <code class="function"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/websocket.h#L652">vws_msg_recv</a>()</code> function works by the exact same
+logic but with messages.
+
+</p><div class="note" style="margin-left: 0.5in; margin-right: 0.5in;"><h3 class="title">Warning: Mixing frame and message functions</h3><p>If you use both the frame and message functions together you will need
+  to be careful how you use them. If for example you pull a frame off the queue
+  via <code class="function"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/websocket.h#L675">vws_frame_recv</a>()</code> and it
+  happens to be part of a series of frames composing a message, and then you
+  call <code class="function"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/websocket.h#L652">vws_msg_recv</a>()</code> to pull a
+  message, you will get a corrupted message because you manually pulled one of
+  its frames off the queue which should have been there as part of the
+  message. So if you use both of these functions together you will need to pay
+  attention to the frames you pull and take note of the message state based on
+  that frame’s type. If you see that that frame is part of a series of frames
+  containing a message, then you will need to manually pull the remaining frames
+  until you reach the last (<code class="literal">FIN</code>) frame. Once you are in that
+  state then you can resume using <code class="function"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/websocket.h#L652">vws_msg_recv</a>()</code> to pull messages as the queue
+  is in a consistent state.</p></div><p>
+
+</p></div><div class="section"><div class="titlepage"><div><div><h3 class="title"><a name="ws.api.client.summary"></a>1.3. Summary</h3></div></div></div><p>That covers the Client API with respect to connections, frames and
+messages. Putting it all together, the following example illustrates the basic
+usage:
+
+</p><pre class="programlisting">
+<span class="preprocessor">#include</span> <span class="string">&lt;vws/websocket.h&gt;</span>
+<span class="preprocessor">#include</span> <span class="string">&lt;assert.h&gt;</span>
+<span class="preprocessor">#include</span> <span class="string">&lt;stdio.h&gt;</span>
+
+<span class="type">int</span> <span class="function-name">main</span>()
+{
+    <span class="comment-delimiter">// </span><span class="comment">Create connection object
+</span>    <span class="type">vws_cnx</span>* <span class="variable-name">cnx</span> = vws_cnx_new();
+
+    <span class="comment-delimiter">// </span><span class="comment">Connect. This will automatically use SSL if "wss" scheme is used.
+</span>    <span class="type">cstr</span> <span class="variable-name">uri</span> = <span class="string">"ws://localhost:8181/websocket"</span>;
+    <span class="keyword">if</span> (vws_connect(cnx, uri) == <span class="constant">false</span>)
+    {
+        printf(<span class="string">"Failed to connect to the WebSocket server\n"</span>);
+        vws_cnx_free(cnx);
+        <span class="keyword">return</span> 1;
+    }
+
+    <span class="comment-delimiter">// </span><span class="comment">Set the timeout for sending and receiving to 2 seconds (the default is
+</span>    <span class="comment-delimiter">// </span><span class="comment">10). This needs an open connection. To limit the time that connecting
+</span>    <span class="comment-delimiter">// </span><span class="comment">takes, use vws_connect_timeout().
+</span>    vws_socket_set_timeout((<span class="type">vws_socket</span>*)cnx, 2);
+
+    <span class="comment-delimiter">// </span><span class="comment">Can check connection state this way. Should always be true here as we
+</span>    <span class="comment-delimiter">// </span><span class="comment">just successfully connected.
+</span>    assert(vws_socket_is_connected((<span class="type">vws_socket</span>*)cnx) == <span class="constant">true</span>);
+
+    <span class="comment-delimiter">// </span><span class="comment">Enable tracing. This will dump frames to the console in human-readable
+</span>    <span class="comment-delimiter">// </span><span class="comment">format as they are sent and received.
+</span>    vws.tracelevel = VT_PROTOCOL;
+
+    <span class="comment-delimiter">// </span><span class="comment">Send a TEXT frame
+</span>    vws_frame_send_text(cnx, <span class="string">"Hello, world!"</span>);
+
+    <span class="comment-delimiter">// </span><span class="comment">Receive websocket message
+</span>    <span class="type">vws_msg</span>* <span class="variable-name">reply</span> = vws_msg_recv(cnx);
+
+    <span class="keyword">if</span> (reply == <span class="constant">NULL</span>)
+    {
+        <span class="comment-delimiter">// </span><span class="comment">There was no message received and it resulted in timeout
+</span>    }
+    <span class="keyword">else</span>
+    {
+        <span class="comment-delimiter">// </span><span class="comment">Free message
+</span>        vws_msg_free(reply);
+    }
+
+    <span class="comment-delimiter">// </span><span class="comment">Send a BINARY message
+</span>    vws_msg_send_binary(cnx, (<span class="type">ucstr</span>)<span class="string">"Hello, world!"</span>, 14);
+
+    <span class="comment-delimiter">// </span><span class="comment">Receive websocket message
+</span>    reply = vws_msg_recv(cnx);
+
+    <span class="keyword">if</span> (reply == <span class="constant">NULL</span>)
+    {
+        <span class="comment-delimiter">// </span><span class="comment">There was no message received and it resulted in timeout
+</span>    }
+    <span class="keyword">else</span>
+    {
+        <span class="comment-delimiter">// </span><span class="comment">Free message
+</span>        vws_msg_free(reply);
+    }
+
+    <span class="comment-delimiter">// </span><span class="comment">Disconnect
+</span>    vws_disconnect(cnx);
+
+    <span class="comment-delimiter">// </span><span class="comment">Free the connection
+</span>    vws_cnx_free(cnx);
+
+    <span class="keyword">return</span> 0;
+}
+</pre><p>
+
+</p><p>In summary, what you see here is a synchronous (blocking) client
+connection model with an optional timeout. This keeps the API simple and
+intuitive. Typically from the client-side this is what you want. The underlying
+socket read (<code class="function"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/socket.c#L654">vws_socket_read</a>()</code>) and
+write (<code class="function"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/socket.c#L1053">vws_socket_write</a>()</code>) operations
+are implemented using the operating system’s <code class="function">poll()</code>
+facility, which provides the combination of blocking and timeout. As such, you
+can send messages/frames and easily wait for responses to arrive with the option
+of a timeout for error detection. Concurrency in this model would be employed
+with threads rather than non-blocking I/O. Multiple connections can operate
+independently within the threads they are created in. The only limitation is
+that a connection should only be used within the thread it was created in, as it
+relies on a thread-local variable (<code class="varname">vws</code>) for error handling
+and tracing.</p></div></div></div><div class="navfooter"><hr><table width="100%" summary="Navigation footer" class="navtable"><tr><td width="40%" align="left"><a accesskey="p" href="ws.build.html">Prev</a> </td><td width="20%" align="center"><a accesskey="u" href="index.html">Up</a></td><td width="40%" align="right"> <a accesskey="n" href="ws.api.aux.html">Next</a></td></tr><tr><td width="40%" align="left" valign="top">3. Building and Installing </td><td width="20%" align="center"><a accesskey="h" href="index.html">Home</a></td><td width="40%" align="right" valign="top"> 2. Common Facilities</td></tr></table></div></body></html>

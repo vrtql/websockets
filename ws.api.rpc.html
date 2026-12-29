@@ -1,0 +1,72 @@
+<html><head><meta http-equiv="Content-Type" content="text/html; charset=UTF-8"><title>4. RPC API</title><link rel="stylesheet" type="text/css" href="docbook.css"><meta name="generator" content="DocBook XSL Stylesheets V1.79.2"><link rel="home" href="index.html" title="VRTQL WebSocket Library"><link rel="up" href="ws.api.html" title="Chapter 2. C API"><link rel="prev" href="ws.api.msg.html" title="3. The Message API"><meta xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" name="viewport" content="width=device-width, initial-scale=1"></head><body bgcolor="white" text="black" link="#0000FF" vlink="#840084" alink="#0000FF"><div class="navheader"><table width="100%" summary="Navigation header" class="navtable"><tr><th colspan="3" align="center">4. RPC API</th></tr><tr><td width="20%" align="left"><a accesskey="p" href="ws.api.msg.html">Prev</a> </td><th width="60%" align="center">Chapter 2. C API</th><td width="20%" align="right"> </td></tr></table><hr></div><div class="section"><div class="titlepage"><div><div><h2 class="title" style="clear: both"><a name="ws.api.rpc"></a>4. RPC API</h2></div></div></div><p>The RPC (Remote Procedure Call) API provides a mechanism for making
+structured function calls over WebSocket connections using the Message API. It
+builds on top of the messaging layer to provide a request-response pattern with
+automatic message tagging and retry logic.</p><div class="section"><div class="titlepage"><div><div><h3 class="title"><a name="ws.api.rpc.client"></a>4.1. Client-Side RPC</h3></div></div></div><p>The client-side RPC API is encapsulated in the <code class="classname"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/rpc.h#L41">vrtql_rpc</a></code> structure. This structure wraps a WebSocket
+connection (<code class="classname"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/websocket.h#L352">vws_cnx</a></code>) and
+provides facilities for making RPC calls, handling timeouts with automatic
+retries, processing out-of-band messages, and reconnecting on connection
+failure.</p><p>You create an RPC instance using <code class="function"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/rpc.h#L69">vrtql_rpc_new</a>()</code>, passing in an established WebSocket
+connection. The RPC instance does not take ownership of the connection —
+you are responsible for freeing both the RPC instance and the connection
+independently. The instance is configured with sensible defaults: five retry
+attempts on timeout and a default out-of-band message handler that simply
+discards unrecognized messages.</p><p>There are two ways to make RPC calls. The first is <code class="function"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/rpc.h#L98">vrtql_rpc_exec</a>()</code>, which is the low-level call. It
+takes a <code class="classname"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/message.h#L43">vrtql_msg</a></code> request, sends
+it to the server, and returns the raw reply message. The caller takes ownership
+of the reply and must free it with <code class="function">vrtql_msg_free()</code>. This
+function automatically generates a random tag and sets it in the message's
+routing map under the key <code class="literal">"t"</code>. It uses this tag to correlate
+the response with the request. Any messages received that do not match the tag
+are passed to the <code class="varname">out_of_band</code> callback handler.</p><p>The second method is <code class="function"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/rpc.h#L115">vrtql_rpc_invoke</a>()</code>, which is a higher-level
+convenience function. It calls <code class="function"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/rpc.h#L98">vrtql_rpc_exec</a>()</code> internally but additionally
+translates the response's <code class="literal">"c"</code> (return code) and
+<code class="literal">"m"</code> (message) headers into the thread-local error state
+(<code class="varname">vws.e.code</code> and <code class="varname">vws.e.text</code>). If the
+response contains content, it is copied into the <code class="varname">rpc-&gt;val</code>
+buffer. This function takes ownership of the request message — the caller
+should not use or free the request after calling it. It returns
+<code class="literal">true</code> if a response was received and <code class="literal">false</code>
+otherwise.</p><p>Both functions handle connection failures gracefully. If the connection
+drops during a send, the RPC instance will attempt to reconnect using the
+<code class="function"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/websocket.h#L480">vws_reconnect</a>()</code> function and, if a
+<code class="varname">reconnect</code> callback is defined, will invoke it to allow the
+caller to perform any post-reconnection setup (such as re-authentication). If
+reconnection succeeds, the send is retried. If reconnection fails or the
+connection drops during a receive, the error state is set with
+<code class="constant">VE_SOCKET</code> along with <code class="constant">VE_SEND</code> or
+<code class="constant">VE_RECV</code> to indicate where the failure occurred.</p><p>You can also generate random tags independently using <code class="function"><a xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" href="https://github.com/vrtql/websockets/blob/09781f74f306e79f06cd8640a54fa45de5e76976/src/rpc.h#L84">vrtql_rpc_tag</a>()</code>, which produces a random alphanumeric
+string of the specified length. The caller is responsible for freeing the
+returned string.</p><p>The following example illustrates basic client-side RPC usage:
+
+</p><pre class="programlisting">
+<span class="comment-delimiter">// </span><span class="comment">Create a WebSocket connection and connect
+</span><span class="type">vws_cnx</span>* <span class="variable-name">cnx</span> = vws_cnx_new();
+vws_connect(cnx, <span class="string">"ws://localhost:8181/websocket"</span>);
+
+<span class="comment-delimiter">// </span><span class="comment">Create an RPC instance using the connection
+</span><span class="type">vrtql_rpc</span>* <span class="variable-name">rpc</span> = vrtql_rpc_new(cnx);
+
+<span class="comment-delimiter">// </span><span class="comment">Create a request message
+</span><span class="type">vrtql_msg</span>* <span class="variable-name">req</span> = vrtql_msg_new();
+vrtql_msg_set_header(req, <span class="string">"id"</span>, <span class="string">"session.login"</span>);
+vrtql_msg_set_header(req, <span class="string">"username"</span>, <span class="string">"admin"</span>);
+vrtql_msg_set_header(req, <span class="string">"password"</span>, <span class="string">"secret"</span>);
+
+<span class="comment-delimiter">// </span><span class="comment">Make the RPC call (low-level)
+</span><span class="type">vrtql_msg</span>* <span class="variable-name">reply</span> = vrtql_rpc_exec(rpc, req);
+
+<span class="keyword">if</span> (reply != <span class="constant">NULL</span>)
+{
+    <span class="type">cstr</span> <span class="variable-name">rc</span> = vrtql_msg_get_header(reply, <span class="string">"c"</span>);
+    printf(<span class="string">"Return code: %s\n"</span>, rc != <span class="constant">NULL</span> ? rc : <span class="string">"none"</span>);
+    vrtql_msg_free(reply);
+}
+
+<span class="comment-delimiter">// </span><span class="comment">Cleanup
+</span>vrtql_msg_free(req);
+vrtql_rpc_free(rpc);
+vws_disconnect(cnx);
+vws_cnx_free(cnx);
+</pre><p>
+
+</p></div></div><div class="navfooter"><hr><table width="100%" summary="Navigation footer" class="navtable"><tr><td width="40%" align="left"><a accesskey="p" href="ws.api.msg.html">Prev</a> </td><td width="20%" align="center"><a accesskey="u" href="ws.api.html">Up</a></td><td width="40%" align="right"> </td></tr><tr><td width="40%" align="left" valign="top">3. The Message API </td><td width="20%" align="center"><a accesskey="h" href="index.html">Home</a></td><td width="40%" align="right" valign="top"> </td></tr></table></div></body></html>

@@ -1,0 +1,133 @@
+<html><head><meta http-equiv="Content-Type" content="text/html; charset=UTF-8"><title>3. Building and Installing</title><link rel="stylesheet" type="text/css" href="docbook.css"><meta name="generator" content="DocBook XSL Stylesheets V1.79.2"><link rel="home" href="index.html" title="VRTQL WebSocket Library"><link rel="up" href="ws.intro.html" title="Chapter 1. Introduction"><link rel="prev" href="ws.intro.ws.html" title="2. WebSocket Overview"><link rel="next" href="ws.api.html" title="Chapter 2. C API"><meta xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook" name="viewport" content="width=device-width, initial-scale=1"></head><body bgcolor="white" text="black" link="#0000FF" vlink="#840084" alink="#0000FF"><div class="navheader"><table width="100%" summary="Navigation header" class="navtable"><tr><th colspan="3" align="center">3. Building and Installing</th></tr><tr><td width="20%" align="left"><a accesskey="p" href="ws.intro.ws.html">Prev</a> </td><th width="60%" align="center">Chapter 1. Introduction</th><td width="20%" align="right"> <a accesskey="n" href="ws.api.html">Next</a></td></tr></table><hr></div><div class="section"><div class="titlepage"><div><div><h2 class="title" style="clear: both"><a name="ws.build"></a>3. Building and Installing</h2></div></div></div><div class="section"><div class="titlepage"><div><div><h3 class="title"><a name="ws.build.src"></a>3.1. Building from Source</h3></div></div></div><p>In order to build the code you need CMake version 3.15 or higher on your
+system. Build as follows:
+
+</p><pre class="screen">
+<code class="prompt">$</code> git clone https://github.com/vrtql/websockets.git
+<code class="prompt">$</code> cd websockets
+<code class="prompt">$</code> cmake .
+<code class="prompt">$</code> make
+<code class="prompt">$</code> sudo make install
+</pre><p>
+
+</p><p>Several CMake options control what is built and how. Each is passed on the
+<span class="command"><strong>cmake</strong></span> command line in the usual way, for example
+<code class="literal">cmake -DVWS_TSAN=ON .</code>. The available options are:
+
+</p><div class="itemizedlist"><ul class="itemizedlist" style="list-style-type: disc; "><li class="listitem"><p><code class="varname">ASAN</code> (default <code class="literal">OFF</code>) builds
+the library and tests with the AddressSanitizer instrumentation for detecting
+memory errors.</p></li><li class="listitem"><p><code class="varname">VWS_TSAN</code> (default <code class="literal">OFF</code>)
+builds the library and tests with the ThreadSanitizer instrumentation for
+detecting data races. Like <code class="varname">ASAN</code>, it is intended for
+development and testing and should be left off for production builds.</p></li></ul></div><p>
+
+</p><p>Unit tests are located in <code class="filename">src/test</code>. As a basic test of
+operation, you can run the <code class="filename">test_websocket</code> test. To run it,
+first start the server as follows:
+
+</p><pre class="screen">
+<code class="prompt">$</code> cd src/test
+<code class="prompt">$</code> ./echo_server
+</pre><p>
+
+This is a small echo server used for testing. After it is started, run
+<code class="filename">test_websocket</code> to see that everything is working:
+
+</p><pre class="screen">
+<code class="prompt">$</code> ./test_websocket
+TEST 1/4 test:send_receive
+
++----------------------------------------------------+
+| Frame Sent                                         |
++----------------------------------------------------+
+  header:   6 bytes
+  fin:      1
+  opcode:   1
+  mask:     1 (0xb95d570f)
+  payload:  7 bytes
+
+da 32 39 7b dc 33 23
+------------------------------------------------------
+
++----------------------------------------------------+
+| Frame Received                                     |
++----------------------------------------------------+
+  header:   2 bytes
+  fin:      1
+  opcode:   1
+  mask:     0 (0x00000000)
+  payload:  7 bytes
+
+  .
+  .
+  .
+</pre><p>
+
+This will connect to the server and run various send/receive tests dumping the
+frames sent to and received from the server to the console.</p></div><div class="section"><div class="titlepage"><div><div><h3 class="title"><a name="ws.build.windows"></a>3.2. Cross Compiling</h3></div></div></div><p>You must have the requisite MinGW compiler and tools installed on your
+system. For Debian/Devuan you would install these as follows:
+
+</p><pre class="screen">
+<code class="prompt">$</code> sudo apt-get install mingw-w64 mingw-w64-tools mingw-w64-common \
+                  g++-mingw-w64-x86-64 mingw-w64-x86-64-dev
+</pre><p>
+
+</p><p>You will need to have OpenSSL for Windows on your system as well. If you
+don't have it you can build as follows. First download the version you want to
+build. Here we will use <code class="filename">openssl-1.1.1u.tar.gz</code> as an
+example. Create the install directory you intend to put OpenSSL in. For example:
+
+</p><pre class="screen">
+<code class="prompt">$</code> mkdir ~/mingw
+</pre><p>
+
+Build OpenSSL. You want to ensure you set the <code class="literal">--prefix</code> to the
+directory you specified above. This is where OpenSSL will install to.
+
+</p><pre class="screen">
+<code class="prompt">$</code> cd /tmp
+<code class="prompt">$</code> tar xzvf openssl-1.1.1u.tar.gz
+<code class="prompt">$</code> cd openssl-1.1.1u
+<code class="prompt">$</code> ./Configure --cross-compile-prefix=x86_64-w64-mingw32- \
+              --prefix=~/mingw shared mingw64 no-tests
+<code class="prompt">$</code> make
+<code class="prompt">$</code> make DESTDIR=~/mingw install
+</pre><p>
+
+Now within the <code class="filename">websockets</code> project. Modify the
+<code class="varname">CMAKE_FIND_ROOT_PATH</code> in the
+<code class="filename">config/windows-toolchain.cmake</code> file to point to where you
+installed OpenSSL. The line to modify is shown in bold below:
+
+</p><pre class="programlisting">
+set(CMAKE_SYSTEM_NAME Windows)
+set(TOOLCHAIN_PREFIX x86_64-w64-mingw32)
+
+# cross compilers to use for C, C++
+set(CMAKE_C_COMPILER ${TOOLCHAIN_PREFIX}-gcc)
+set(CMAKE_CXX_COMPILER ${TOOLCHAIN_PREFIX}-g++)
+set(CMAKE_Fortran_COMPILER ${TOOLCHAIN_PREFIX}-gfortran)
+set(CMAKE_RC_COMPILER ${TOOLCHAIN_PREFIX}-windres)
+
+# Set to where you have it installed
+<strong xmlns:fo="http://www.w3.org/1999/XSL/Format" xmlns:d="http://docbook.org/ns/docbook">set(CMAKE_FIND_ROOT_PATH "/home/bubba/mingw/openssl")</strong>
+
+# modify default behavior of FIND_XXX() commands
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+</pre><p>
+
+In this example it would be
+<code class="filename">~/mingw/openssl</code> (you might want to use full path). Then
+invoke CMake as follows:
+
+</p><pre class="screen">
+<code class="prompt">$</code> cmake -DCMAKE_TOOLCHAIN_FILE=config/windows-toolchain.cmake
+</pre><p>
+
+Then build as normal:
+
+</p><pre class="screen">
+  <code class="prompt">$</code> make
+</pre><p>
+</p></div></div><div class="navfooter"><hr><table width="100%" summary="Navigation footer" class="navtable"><tr><td width="40%" align="left"><a accesskey="p" href="ws.intro.ws.html">Prev</a> </td><td width="20%" align="center"><a accesskey="u" href="ws.intro.html">Up</a></td><td width="40%" align="right"> <a accesskey="n" href="ws.api.html">Next</a></td></tr><tr><td width="40%" align="left" valign="top">2. WebSocket Overview </td><td width="20%" align="center"><a accesskey="h" href="index.html">Home</a></td><td width="40%" align="right" valign="top"> Chapter 2. C API</td></tr></table></div></body></html>
